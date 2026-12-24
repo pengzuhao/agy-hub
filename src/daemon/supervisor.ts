@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import net from 'node:net';
 import type { AgyHubConfig, DaemonRuntimeState } from '../types.js';
 import {
   appendRedactedLog,
@@ -18,6 +17,11 @@ import { applyIdeServerUrl, clearIdeServerUrl } from '../core/ide-settings.js';
 import { triggerIdeWindowsReload } from '../core/ide-bridge.js';
 import { getBinaryInfo, scanAgyHubProcesses } from '../core/process-scanner.js';
 import { discoverIdeWorkspaces } from '../core/workspace-scanner.js';
+import {
+  allocateFreeLoopbackPort,
+  startLoopbackProxy,
+  type LoopbackProxyHandle,
+} from './loopback-proxy.js';
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const KEEP_LOG_BYTES = 1 * 1024 * 1024;
@@ -41,18 +45,6 @@ async function rotateLogIfNeeded(homeDir: string): Promise<void> {
   } catch {
     // ignore
   }
-}
-
-function checkPortAvailable(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.once('error', () => resolve(false));
-    srv.once('listening', () => {
-      srv.close(() => resolve(true));
-    });
-    srv.listen(port, '127.0.0.1');
-  });
 }
 
 async function probeHealthz(port: number): Promise<boolean> {
@@ -135,15 +127,32 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     process.exit(1);
   }
 
-  const portFree = await checkPortAvailable(config.port);
-  if (!portFree) {
-    const msg = `Port 127.0.0.1:${config.port} is already in use by another process.`;
+  const csrfToken = crypto.randomUUID();
+  const internalHubPort = await allocateFreeLoopbackPort(config.port);
+
+  let proxy: LoopbackProxyHandle;
+  try {
+    proxy = await startLoopbackProxy({
+      listenPort: config.port,
+      upstreamPort: internalHubPort,
+      hubCsrfToken: csrfToken,
+      onError: (msg) => {
+        void appendRedactedLog('WARN', `[proxy] ${msg}`, homeDir);
+      },
+    });
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const msg =
+      code === 'EADDRINUSE'
+        ? `Port 127.0.0.1:${config.port} is already in use by another process.`
+        : `Failed to bind loopback proxy on 127.0.0.1:${config.port}: ${err instanceof Error ? err.message : String(err)}`;
     await appendRedactedLog('ERROR', msg, homeDir);
     await saveRuntimeState(
       {
         supervisorPid: process.pid,
         hubPid: null,
         port: config.port,
+        internalHubPort: null,
         startedAt,
         hubStartedAt: null,
         agyVersion: binInfo.version,
@@ -172,10 +181,9 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     }
   }
 
-  const csrfToken = crypto.randomUUID();
   const hubArgs = [
     '--hub',
-    `--hub-port=${config.port}`,
+    `--hub-port=${internalHubPort}`,
     `--app_data_dir=${config.appDataDir}`,
     ...validDirs.map((d) => `--add-dir=${d}`),
   ];
@@ -184,6 +192,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     supervisorPid: process.pid,
     hubPid: null,
     port: config.port,
+    internalHubPort,
     startedAt,
     hubStartedAt: null,
     agyVersion: binInfo.version,
@@ -200,7 +209,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
 
   await appendRedactedLog(
     'INFO',
-    `Starting shared agy --hub on 127.0.0.1:${config.port} (app_data_dir=${config.appDataDir}, dirs=${validDirs.length})`,
+    `Starting shared agy --hub behind loopback proxy 127.0.0.1:${config.port} -> 127.0.0.1:${internalHubPort} (app_data_dir=${config.appDataDir}, dirs=${validDirs.length})`,
     homeDir
   );
 
@@ -223,6 +232,46 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   let stdoutBuf = '';
   let stderrBuf = '';
 
+  const applyCleanIdeTakeoverOnce = async () => {
+    if (bootstrapApplied) return;
+    bootstrapApplied = true;
+    const cleanProxyUrl = `http://127.0.0.1:${config.port}`;
+    const latestConfig = await loadConfig(homeDir).catch(() => config);
+    if (latestConfig.takeoverIde) {
+      try {
+        await applyIdeServerUrl(latestConfig.ideSettingsPath, cleanProxyUrl);
+        await appendRedactedLog(
+          'INFO',
+          `Applied clean loopback antigravity.serverUrl (${cleanProxyUrl}) to IDE settings.json`,
+          homeDir
+        );
+        const trig = await triggerIdeWindowsReload({
+          reason: 'hub-bootstrap-updated',
+          homeDir,
+        }).catch(() => null);
+        if (trig && trig.connectedWindowCount > 0) {
+          await appendRedactedLog(
+            'INFO',
+            `Triggered reload for ${trig.connectedWindowCount} connected IDE window(s) after hub startup`,
+            homeDir
+          );
+        }
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        state.lastError = `Failed to update IDE settings.json: ${errMsg}`;
+        await appendRedactedLog('ERROR', state.lastError, homeDir);
+      }
+    } else {
+      await appendRedactedLog(
+        'INFO',
+        'Hub ready behind loopback proxy (takeoverIde=false; IDE settings.json untouched)',
+        homeDir
+      );
+    }
+    state.updatedAt = new Date().toISOString();
+    await saveRuntimeState(state, homeDir);
+  };
+
   const handleOutputLine = async (source: 'stdout' | 'stderr', rawLine: string) => {
     const trimmed = rawLine.trim();
     if (!trimmed) return;
@@ -236,45 +285,10 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
       state.agyVersion = cliVerMatch[1];
     }
 
-    // Capture local bootstrap URL in memory only; never log raw token
-    const urlMatch = trimmed.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+\/#t=[^\s"'<>]+/);
+    // Detect hub readiness from startup URL without ever writing #t= into settings.json or logs
+    const urlMatch = trimmed.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+(?:\/#t=[^\s"'<>]+)?/);
     if (urlMatch && !bootstrapApplied) {
-      bootstrapApplied = true;
-      const loopbackUrl = urlMatch[0].replace('://localhost:', '://127.0.0.1:');
-      const latestConfig = await loadConfig(homeDir).catch(() => config);
-      if (latestConfig.takeoverIde) {
-        try {
-          await applyIdeServerUrl(latestConfig.ideSettingsPath, loopbackUrl);
-          await appendRedactedLog(
-            'INFO',
-            `Applied antigravity.serverUrl for 127.0.0.1:${config.port} to IDE settings.json (token redacted)`,
-            homeDir
-          );
-          const trig = await triggerIdeWindowsReload({
-            reason: 'hub-bootstrap-updated',
-            homeDir,
-          }).catch(() => null);
-          if (trig && trig.connectedWindowCount > 0) {
-            await appendRedactedLog(
-              'INFO',
-              `Triggered reload for ${trig.connectedWindowCount} connected IDE window(s) after bootstrap update`,
-              homeDir
-            );
-          }
-        } catch (err: unknown) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          state.lastError = `Failed to update IDE settings.json: ${errMsg}`;
-          await appendRedactedLog('ERROR', state.lastError, homeDir);
-        }
-      } else {
-        await appendRedactedLog(
-          'INFO',
-          'Hub bootstrap ready (takeoverIde=false; IDE settings.json untouched)',
-          homeDir
-        );
-      }
-      state.updatedAt = new Date().toISOString();
-      await saveRuntimeState(state, homeDir);
+      await applyCleanIdeTakeoverOnce();
     }
 
     await appendRedactedLog(
@@ -307,7 +321,8 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   const stopChildGracefully = async (reason: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    await appendRedactedLog('INFO', `Stopping agy --hub (${reason})`, homeDir);
+    await appendRedactedLog('INFO', `Stopping agy --hub and loopback proxy (${reason})`, homeDir);
+    await proxy.close().catch(() => {});
     if (child.pid && child.exitCode === null) {
       try {
         child.kill('SIGTERM');
@@ -336,6 +351,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
       await stopChildGracefully(`received ${sig}`);
       state.healthy = false;
       state.hubPid = null;
+      state.internalHubPort = null;
       state.supervisorPid = null;
       state.updatedAt = new Date().toISOString();
       await saveRuntimeState(state, homeDir);
@@ -353,9 +369,12 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     state.lastHealthCheckAt = new Date().toISOString();
 
     if (healthy) {
+      if (!bootstrapApplied) {
+        await applyCleanIdeTakeoverOnce();
+      }
       state.lastError = null;
       state.activeRunningConversations = await queryRunningConversationsCount(
-        config.port,
+        internalHubPort,
         csrfToken
       );
 
@@ -425,10 +444,12 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     clearInterval(pollTimer);
     if (shuttingDown) return;
     void (async () => {
+      await proxy.close().catch(() => {});
       const msg = `agy --hub exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
       await appendRedactedLog('ERROR', msg, homeDir);
       state.healthy = false;
       state.hubPid = null;
+      state.internalHubPort = null;
       state.lastError = msg;
       state.updatedAt = new Date().toISOString();
       await saveRuntimeState(state, homeDir);

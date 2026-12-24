@@ -22,7 +22,7 @@ When you open multiple Antigravity IDE windows simultaneously, each window spawn
 
 AGY Hub solves this cleanly without altering the official `agy` binary:
 
-1. **One Shared `agy --hub`, Zero Desync**: Hosts a single official `agy --hub` process on `127.0.0.1:4400` managed by macOS `launchd` (`com.local.agy-hub`, `RunAtLoad` + `KeepAlive`), and atomically points Antigravity IDE (`antigravity.serverUrl`) to that loopback hub.
+1. **One Shared `agy --hub`, Full IDE Compatibility**: Hosts a single official `agy --hub` behind a built-in loopback reverse proxy (`127.0.0.1:4400`, managed by macOS `launchd` `com.local.agy-hub`), writing a clean fragment-free `http://127.0.0.1:4400` into `antigravity.serverUrl` and bridging per-window CSRF headers so **Chat, Generate Commit Message, and Inline Completion** all work seamlessly across every window.
 2. **Per-Window Sidebar Isolation**: Keeps each IDE window's conversation list scoped to its active repository (`Projects` grouping + `Current workspace` filter in `state.vscdb`) so all windows share one synced backend without mixing unrelated projects together.
 3. **Zero-Quit In-Place Window Reload (`IDE Bridge`)**: Ships a lightweight companion VSIX (`agy-hub-local.agy-hub-bridge`) that watches `~/.agy-hub/reload-trigger.json` and reloads open IDE windows in place when the hub starts, restarts, adopts directories, or rolls back.
 4. **Automatic Workspace Discovery & Idle Auto-Adopt**: Scans running `agy --hub` flags, `globalStorage/storage.json`, and recent `workspaceStorage` (including `.code-workspace` files). Adopt new directories with one click in the Sidebar UI, or turn on **Auto-Adopt on Idle** (waits until `ListConversations` reports zero active turns before restarting).

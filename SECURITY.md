@@ -4,12 +4,14 @@
 
 **AGY Hub** manages a local macOS `agy --hub` daemon and synchronizes Antigravity IDE windows strictly on your machine. It sends zero telemetry, opens zero public network ports, and enforces strict token hygiene:
 
-- **Loopback-Only Binding & URL Validation**:
-  - The supervisor checks port availability and probes `/healthz` strictly on `127.0.0.1`.
-  - `applyIdeServerUrl()` parses every candidate URL and refuses to write any host other than `127.0.0.1` or `localhost` into `settings.json`.
-- **In-Memory Token Handling & Output Redaction**:
+- **Loopback-Only Reverse Proxy, Host/Origin Guard & URL Validation**:
+  - `supervisor.ts` binds the internal `agy --hub` process on a private ephemeral `127.0.0.1` port and exposes the configured port (`127.0.0.1:4400`) through `src/daemon/loopback-proxy.ts`.
+  - Every HTTP and WebSocket request to the proxy validates `Host` (`127.0.0.1:<port>` / `localhost:<port>` / `[::1]:<port>`) to block DNS rebinding, and validates `Origin` (allowing only same-origin loopback and `vscode-webview://` / `vscode-file://`, rejecting third-party sites and `Origin: null` with `403`).
+  - `applyIdeServerUrl()` writes a clean fragment-free loopback URL (`http://127.0.0.1:<port>`, no `#t=` bootstrap token stored in `settings.json`) and rejects any non-loopback host.
+- **In-Memory Token Handling, Scoped CSRF Bridging & Output Redaction**:
   - Per-run `ANTIGRAVITY_SERVER_CSRF_TOKEN` values are generated with `crypto.randomUUID()` and kept strictly in process memory.
-  - Bootstrap URLs (`#t=...`) emitted by `agy --hub` are captured in memory to update IDE `settings.json` and are scrubbed by `redactSensitive()` (covering `#t=`, `--csrf_token`, `x-antigravity-csrf-token` / `x-codeium-csrf-token`, JSON token fields, and `Bearer` tokens) before reaching logs, `state.json`, CLI stdout, or MCP responses.
+  - Because each Antigravity IDE window generates its own per-window CSRF UUID for `LanguageServerService` RPCs (Generate Commit Message, Inline Completion), the loopback proxy bridges non-empty `x-codeium-csrf-token` / `x-antigravity-csrf-token` headers to the shared hub's in-memory token only after `Host` and `Origin` checks pass. Requests without a CSRF header are never auto-authenticated.
+  - `redactSensitive()` scrubs `#t=`, `--csrf_token`, CSRF headers, JSON token keys, and `Bearer` tokens before any string reaches logs, `state.json`, CLI stdout, or MCP responses.
 - **Restrictive File Permissions & Safe Atomic Writes**:
   - `~/.agy-hub/config.json`, `state.json`, `logs/agy-hub.log`, `reload-trigger.json`, and `ide-windows/*.json` are written with mode `0600` using temp-file + atomic `rename`.
   - Before modifying Antigravity IDE's `settings.json` or `globalStorage/state.vscdb`, AGY Hub creates a one-time `.agy-hub.bak` backup and fails closed on malformed JSONC instead of overwriting user configuration.

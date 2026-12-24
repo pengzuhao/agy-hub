@@ -22,7 +22,7 @@
 
 AGY Hub 在不修改官方 `agy` 二进制的前提下提供完整解法：
 
-1. **全局唯一 `agy --hub`，告别跨窗口不同步**：通过 macOS `launchd`（`com.local.agy-hub`，配置 `RunAtLoad` 与 `KeepAlive`）托管单个官方 `agy --hub`（默认监听 `127.0.0.1:4400`），并原子化写入 IDE 的 `antigravity.serverUrl` 让所有窗口共享同一后端。
+1. **全局唯一 `agy --hub`，全功能无缝兼容**：通过 macOS `launchd`（`com.local.agy-hub`，配置 `RunAtLoad` 与 `KeepAlive`）在内置本机回环代理（默认 `127.0.0.1:4400`）后托管单个官方 `agy --hub`，向 `antigravity.serverUrl` 写入不含 `#t=` 的干净地址并桥接窗口级 CSRF 请求头，让多窗口**侧边栏聊天、Generate Commit Message 与行内补全**全部正常工作。
 2. **窗口级侧边栏会话隔离**：自动维护 `state.vscdb` 中的 `Projects` 分组与 `Current workspace` 筛选条件，让多个窗口在底层共享同步的同时，各自侧边栏只显示当前仓库的会话，互不干扰。
 3. **免退出一键原地重载（`IDE Bridge`）**：内置轻量伴侣扩展 VSIX（`agy-hub-local.agy-hub-bridge`），监听 `~/.agy-hub/reload-trigger.json`，在 Hub 启动、重启、纳入新目录或回滚时直接触发各窗口原地重载，无需退出整个 IDE。
 4. **工作区自动发现与空闲自动纳管**：自动扫描在跑的 `agy --hub` 参数、`globalStorage/storage.json` 及近 14 天的 `workspaceStorage`（支持展开 `.code-workspace`）。可在侧边栏面板一键纳入新目录，或开启 **空闲自动纳入（Auto-Adopt on Idle）**——严格等待 `ListConversations` 返回 0 个运行中对话时才平滑重启，绝不打断正在执行的 Agent 任务。

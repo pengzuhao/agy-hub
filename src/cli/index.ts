@@ -36,8 +36,12 @@ program
       console.log(JSON.stringify(s, null, 2));
       return;
     }
+    const internalSuffix =
+      s.runtime?.internalHubPort && s.runtime.internalHubPort !== (s.runtime?.port ?? s.config.port)
+        ? ` -> internal :${s.runtime.internalHubPort}`
+        : '';
     console.log(`State:       ${s.state}`);
-    console.log(`Endpoint:    http://127.0.0.1:${s.runtime?.port ?? s.config.port}`);
+    console.log(`Endpoint:    http://127.0.0.1:${s.runtime?.port ?? s.config.port}${internalSuffix}`);
     console.log(`Hub PID:     ${s.runtime?.hubPid ?? '-'}`);
     console.log(`IDE Mode:    ${s.ide.takeoverActive ? `takeover (${s.ide.serverUrlMasked})` : 'default'}`);
     console.log(

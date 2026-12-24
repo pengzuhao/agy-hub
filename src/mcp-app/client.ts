@@ -329,11 +329,16 @@ function renderStatus(s: HubStatusSnapshot) {
           ? '<span class="muted">launchd 守护</span>'
           : `<button class="btn btn-sm btn-danger-ghost" data-action="kill-pid" data-pid="${p.pid}" type="button">终止</button>`;
 
+        const portDisplay =
+          p.isManagedHub && s.runtime?.internalHubPort && s.runtime.port !== p.port
+            ? `${s.runtime.port} → ${p.port ?? '-'}`
+            : String(p.port ?? '-');
+
         return `
           <tr>
             <td>${roleBadge}${staleBadge}</td>
             <td class="mono">${p.pid}</td>
-            <td class="mono">${p.port ?? '-'}</td>
+            <td class="mono">${portDisplay}</td>
             <td class="mono">${escapeHtml(p.startedAt)}</td>
             <td>${dirsHtml}</td>
             <td class="col-action">${actionHtml}</td>

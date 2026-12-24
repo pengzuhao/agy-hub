@@ -27,6 +27,8 @@ export interface DaemonRuntimeState {
   supervisorPid: number | null;
   hubPid: number | null;
   port: number;
+  /** Internal loopback port where the child `agy --hub` process listens behind the proxy. */
+  internalHubPort?: number | null;
   startedAt: string | null;
   hubStartedAt: string | null;
   agyVersion: string | null;

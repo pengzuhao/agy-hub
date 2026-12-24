@@ -98,7 +98,7 @@
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label">启动时自动接管 Antigravity IDE</div>
-              <div class="setting-desc">自动把本生命周期的 loopback URL 写入 IDE settings.json 的 <code class="mono">antigravity.serverUrl</code>（Token 不进日志、不露明文）。关闭会立即回滚。</div>
+              <div class="setting-desc">自动将干净的本机代理地址（<code class="mono">http://127.0.0.1:端口</code>，不含 <code class="mono">#t=</code>）写入 IDE settings.json 的 <code class="mono">antigravity.serverUrl</code>，兼容聊天、Generate Commit 与行内补全；关闭立即回滚。</div>
             </div>
             <div class="setting-control">
               <label class="switch">
