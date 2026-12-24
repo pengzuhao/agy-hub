@@ -14,7 +14,7 @@ import {
   saveRuntimeState,
 } from '../core/config.js';
 import { applyIdeServerUrl, clearIdeServerUrl } from '../core/ide-settings.js';
-import { triggerIdeWindowsReload } from '../core/ide-bridge.js';
+import { readLiveIdeBridgeWindows, triggerIdeWindowsReload } from '../core/ide-bridge.js';
 import { getBinaryInfo, scanAgyHubProcesses } from '../core/process-scanner.js';
 import { discoverIdeWorkspaces } from '../core/workspace-scanner.js';
 import {
@@ -129,6 +129,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
 
   const csrfToken = crypto.randomUUID();
   const internalHubPort = await allocateFreeLoopbackPort(config.port);
+  let liveIsolateByWorkspace = config.isolateByWorkspace;
 
   let proxy: LoopbackProxyHandle;
   try {
@@ -136,6 +137,11 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
       listenPort: config.port,
       upstreamPort: internalHubPort,
       hubCsrfToken: csrfToken,
+      isWorkspaceIsolationEnabled: () => liveIsolateByWorkspace,
+      getActiveWindowDirs: async () => {
+        const windows = await readLiveIdeBridgeWindows(homeDir);
+        return windows.flatMap((w) => w.dirs);
+      },
       onError: (msg) => {
         void appendRedactedLog('WARN', `[proxy] ${msg}`, homeDir);
       },
@@ -378,10 +384,11 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
         csrfToken
       );
 
-      // Re-read config live to honor autoAdoptOnIdle / takeoverIde toggles
+      // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace toggles
       let liveConfig: AgyHubConfig = config;
       try {
         liveConfig = await loadConfig(homeDir);
+        liveIsolateByWorkspace = liveConfig.isolateByWorkspace;
       } catch {
         // keep startup config on transient error
       }

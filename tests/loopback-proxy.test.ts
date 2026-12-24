@@ -1,11 +1,14 @@
 import http from 'node:http';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   allocateFreeLoopbackPort,
+  evaluateNotificationOwnership,
   isAllowedLoopbackHost,
   isAllowedOrigin,
   isCsrfBridgeAllowedPath,
+  patchMainJsForNotificationGuard,
   startLoopbackProxy,
   type LoopbackProxyHandle,
 } from '../src/daemon/loopback-proxy.js';
@@ -72,8 +75,47 @@ async function startMockHub(expectedCsrf: string): Promise<{
       return;
     }
 
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+      if (csrf !== expectedCsrf) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated', message: 'invalid CSRF token' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          trajectorySummaries: {
+            'c-repo-a': {
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///tmp/devops/repo-a' }],
+            },
+            'c-subagent': {
+              workspaces: [],
+              trajectoryMetadata: { parentConversationId: 'c-repo-a' },
+            },
+            'c-orphan': {
+              workspaces: [{ workspaceFolderAbsoluteUri: 'file:///tmp/other/closed-repo' }],
+            },
+          },
+        })
+      );
+      return;
+    }
+
+    if (req.url?.startsWith('/main.js')) {
+      const sampleBundle =
+        'function AKe(){return Tie(b=>{window.parent.postMessage({...b,source:"antigravity-iframe"},"*")},()=>{});}';
+      const gz = zlib.gzipSync(Buffer.from(sampleBundle, 'utf8'));
+      res.writeHead(200, {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        ETag: '"abc123"',
+      });
+      res.end(gz);
+      return;
+    }
+
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end('<html><body>hub</body></html>');
+    res.end('<html><head><title>Antigravity</title></head><body>hub</body></html>');
   });
 
   server.on('connection', (sock) => {
@@ -326,5 +368,132 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     });
     expect(echoed).toContain('101 Switching Protocols');
     expect(echoed).toContain('echo:ping-agy');
+  });
+
+  it('evaluates workspace notification ownership accurately including nested and orphan windows', () => {
+    // Exact match
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/devops/agy-pet'],
+        windowWorkspace: 'file:///tmp/devops/agy-pet',
+        activeWindowDirs: ['/tmp/devops/agy-pet', '/tmp/devops/mymacs'],
+      })
+    ).toEqual({ allow: true, reason: 'exact-match' });
+
+    // Unrelated repo suppressed
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/devops/agy-pet'],
+        windowWorkspace: 'file:///tmp/devops/mymacs',
+        activeWindowDirs: ['/tmp/devops/agy-pet', '/tmp/devops/mymacs'],
+      })
+    ).toEqual({ allow: false, reason: 'workspace-mismatch' });
+
+    // Parent window (/tmp/devops) suppressed when child window (/tmp/devops/agy-pet) is open
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/devops/agy-pet'],
+        windowWorkspace: 'file:///tmp/devops',
+        activeWindowDirs: ['/tmp/devops', '/tmp/devops/agy-pet'],
+      })
+    ).toEqual({ allow: false, reason: 'more-specific-window-open' });
+
+    // Parent window allowed when child window is NOT open
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/devops/agy-pet'],
+        windowWorkspace: 'file:///tmp/devops',
+        activeWindowDirs: ['/tmp/devops', '/tmp/devops/mymacs'],
+      })
+    ).toEqual({ allow: true, reason: 'ancestor-match' });
+
+    // Orphan/CLI conversation notifies only ONE elected active window
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/closed-repo'],
+        windowWorkspace: 'file:///tmp/a-repo',
+        activeWindowDirs: ['/tmp/b-repo', '/tmp/a-repo'],
+      })
+    ).toEqual({ allow: true, reason: 'orphan-elected-window' });
+
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/closed-repo'],
+        windowWorkspace: 'file:///tmp/b-repo',
+        activeWindowDirs: ['/tmp/b-repo', '/tmp/a-repo'],
+      })
+    ).toEqual({ allow: false, reason: 'orphan-suppressed-other-window' });
+  });
+
+  it('injects notification guard for IDE webviews, patches main.js, and answers should-notify accurately', async () => {
+    const realHubCsrf = 'real-notify-csrf-5555';
+    const upstream = await startMockHub(realHubCsrf);
+    const listenPort = await allocateFreeLoopbackPort(upstream.port);
+
+    const proxy = await startLoopbackProxy({
+      listenPort,
+      upstreamPort: upstream.port,
+      hubCsrfToken: realHubCsrf,
+      isWorkspaceIsolationEnabled: () => true,
+      getActiveWindowDirs: async () => ['/tmp/devops/repo-a', '/tmp/devops/repo-b'],
+    });
+    cleanups.push(() => proxy.close());
+
+    // 1. IDE sidebar HTML request gets guard script injected
+    const ideHtml = await (
+      await fetch(
+        `http://127.0.0.1:${listenPort}/?extensionView=true&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-a')}`
+      )
+    ).text();
+    expect(ideHtml).toContain('data-agy-hub-guard="1"');
+    expect(ideHtml).toContain('__AGY_HUB_POST_PARENT__');
+
+    // 2. Ordinary browser GET / does NOT inject guard script
+    const plainHtml = await (await fetch(`http://127.0.0.1:${listenPort}/`)).text();
+    expect(plainHtml).not.toContain('data-agy-hub-guard="1"');
+
+    // 3. main.js patches the single antigravity-iframe postMessage site and updates ETag
+    const mainJsRes = await fetch(`http://127.0.0.1:${listenPort}/main.js?v=test1`);
+    expect(mainJsRes.status).toBe(200);
+    expect(mainJsRes.headers.get('etag')).toBe('"abc123-agyhub1"');
+    const mainJsText = await mainJsRes.text();
+    expect(mainJsText).toContain('window.__AGY_HUB_POST_PARENT__');
+    expect(patchMainJsForNotificationGuard('no match here').patched).toBe(false);
+
+    // 4. should-notify allows matching workspace, blocks unrelated workspace, inherits parent for subagents
+    const allowRes = await (
+      await fetch(
+        `http://127.0.0.1:${listenPort}/__agy_hub__/should-notify?cascadeId=c-repo-a&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-a')}`
+      )
+    ).json();
+    expect(allowRes).toEqual({ allow: true, reason: 'exact-match' });
+
+    const blockRes = await (
+      await fetch(
+        `http://127.0.0.1:${listenPort}/__agy_hub__/should-notify?cascadeId=c-repo-a&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-b')}`
+      )
+    ).json();
+    expect(blockRes).toEqual({ allow: false, reason: 'workspace-mismatch' });
+
+    const subagentAllow = await (
+      await fetch(
+        `http://127.0.0.1:${listenPort}/__agy_hub__/should-notify?cascadeId=c-subagent&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-a')}`
+      )
+    ).json();
+    expect(subagentAllow).toEqual({ allow: true, reason: 'exact-match' });
+
+    const subagentBlock = await (
+      await fetch(
+        `http://127.0.0.1:${listenPort}/__agy_hub__/should-notify?cascadeId=c-subagent&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-b')}`
+      )
+    ).json();
+    expect(subagentBlock).toEqual({ allow: false, reason: 'workspace-mismatch' });
+
+    // 5. Negative: should-notify rejects disallowed Origin with 403
+    const evilNotify = await fetch(
+      `http://127.0.0.1:${listenPort}/__agy_hub__/should-notify?cascadeId=c-repo-a&workspaceUri=file:///tmp/devops/repo-a`,
+      { headers: { Origin: 'https://evil.example' } }
+    );
+    expect(evilNotify.status).toBe(403);
   });
 });
