@@ -1,0 +1,249 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AgyHubConfig, DaemonRuntimeState } from '../types.js';
+
+export const LAUNCHD_LABEL = 'com.local.agy-hub';
+
+export function getHomeDir(): string {
+  return process.env.AGY_HUB_HOME
+    ? path.resolve(process.env.AGY_HUB_HOME)
+    : path.join(os.homedir(), '.agy-hub');
+}
+
+export function getConfigPath(homeDir = getHomeDir()): string {
+  return path.join(homeDir, 'config.json');
+}
+
+export function getStatePath(homeDir = getHomeDir()): string {
+  return path.join(homeDir, 'state.json');
+}
+
+export function getLogPath(homeDir = getHomeDir()): string {
+  return path.join(homeDir, 'logs', 'agy-hub.log');
+}
+
+export function getDefaultIdeSettingsPath(): string {
+  if (process.env.AGY_IDE_SETTINGS_PATH) {
+    return path.resolve(process.env.AGY_IDE_SETTINGS_PATH);
+  }
+  if (process.platform === 'darwin') {
+    return path.join(
+      os.homedir(),
+      'Library',
+      'Application Support',
+      'Antigravity IDE',
+      'User',
+      'settings.json'
+    );
+  }
+  return path.join(os.homedir(), '.config', 'Antigravity IDE', 'User', 'settings.json');
+}
+
+export function getDefaultAgyBinPath(): string {
+  if (process.env.AGY_BIN_PATH) {
+    return path.resolve(process.env.AGY_BIN_PATH);
+  }
+  return path.join(os.homedir(), '.gemini', 'bin', 'agy');
+}
+
+export function getDefaultConfig(): AgyHubConfig {
+  return {
+    port: 4400,
+    appDataDir: 'antigravity',
+    agyBinPath: getDefaultAgyBinPath(),
+    dirs: [],
+    ignoredDirs: [],
+    takeoverIde: true,
+    autoAdoptOnIdle: false,
+    isolateByWorkspace: true,
+    ideSettingsPath: getDefaultIdeSettingsPath(),
+    pollIntervalSec: 15,
+  };
+}
+
+/**
+ * Redacts bootstrap tokens (#t=...), CSRF tokens, and bearer tokens before writing
+ * any string to logs, runtime state, or MCP responses.
+ */
+export function redactSensitive(text: string): string {
+  return text
+    .replace(/(#t=)[^\s"'&<>]+/gi, '$1<REDACTED>')
+    .replace(/(--csrf_token[=\s]+)[^\s"'&]+/gi, '$1<REDACTED>')
+    .replace(/(x-(?:codeium|antigravity)-csrf-token\s*:\s*)[^\s"',}]+/gi, '$1<REDACTED>')
+    .replace(/("(?:csrfToken|bootstrapToken|token|accessToken)"\s*:\s*")[^"]+(")/gi, '$1<REDACTED>$2')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<REDACTED>');
+}
+
+export function maskServerUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  return redactSensitive(trimmed);
+}
+
+export function normalizeDirPath(raw: string): string {
+  const expanded = raw.startsWith('~/')
+    ? path.join(os.homedir(), raw.slice(2))
+    : raw === '~'
+      ? os.homedir()
+      : raw;
+  const resolved = path.resolve(expanded.trim());
+  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+}
+
+export function dedupeDirs(dirs: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const d of dirs) {
+    if (typeof d !== 'string' || !d.trim()) continue;
+    const norm = normalizeDirPath(d);
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+export function validatePort(port: number): number {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error(`Invalid port ${port}: must be an integer between 1024 and 65535.`);
+  }
+  return port;
+}
+
+export async function loadConfig(homeDir = getHomeDir()): Promise<AgyHubConfig> {
+  const defaults = getDefaultConfig();
+  const cfgPath = getConfigPath(homeDir);
+  let raw: string;
+  try {
+    raw = await fs.readFile(cfgPath, 'utf8');
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return defaults;
+    }
+    throw err;
+  }
+
+  let parsed: Partial<AgyHubConfig>;
+  try {
+    parsed = JSON.parse(raw) as Partial<AgyHubConfig>;
+  } catch (err: unknown) {
+    throw new Error(
+      `Failed to parse ${cfgPath}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  return {
+    port: typeof parsed.port === 'number' ? validatePort(parsed.port) : defaults.port,
+    appDataDir:
+      typeof parsed.appDataDir === 'string' && parsed.appDataDir.trim()
+        ? parsed.appDataDir.trim()
+        : defaults.appDataDir,
+    agyBinPath:
+      typeof parsed.agyBinPath === 'string' && parsed.agyBinPath.trim()
+        ? normalizeDirPath(parsed.agyBinPath)
+        : defaults.agyBinPath,
+    dirs: Array.isArray(parsed.dirs) ? dedupeDirs(parsed.dirs) : defaults.dirs,
+    ignoredDirs: Array.isArray(parsed.ignoredDirs)
+      ? dedupeDirs(parsed.ignoredDirs)
+      : defaults.ignoredDirs,
+    takeoverIde:
+      typeof parsed.takeoverIde === 'boolean' ? parsed.takeoverIde : defaults.takeoverIde,
+    autoAdoptOnIdle:
+      typeof parsed.autoAdoptOnIdle === 'boolean'
+        ? parsed.autoAdoptOnIdle
+        : defaults.autoAdoptOnIdle,
+    isolateByWorkspace:
+      typeof parsed.isolateByWorkspace === 'boolean'
+        ? parsed.isolateByWorkspace
+        : defaults.isolateByWorkspace,
+    ideSettingsPath:
+      typeof parsed.ideSettingsPath === 'string' && parsed.ideSettingsPath.trim()
+        ? normalizeDirPath(parsed.ideSettingsPath)
+        : defaults.ideSettingsPath,
+    pollIntervalSec:
+      typeof parsed.pollIntervalSec === 'number' &&
+      Number.isFinite(parsed.pollIntervalSec) &&
+      parsed.pollIntervalSec >= 5 &&
+      parsed.pollIntervalSec <= 300
+        ? Math.round(parsed.pollIntervalSec)
+        : defaults.pollIntervalSec,
+  };
+}
+
+export async function atomicWriteFile(filePath: string, content: string, mode = 0o600): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode });
+  await fs.rename(tmpPath, filePath);
+}
+
+export async function saveConfig(
+  config: AgyHubConfig,
+  homeDir = getHomeDir()
+): Promise<AgyHubConfig> {
+  const clean: AgyHubConfig = {
+    ...config,
+    port: validatePort(config.port),
+    dirs: dedupeDirs(config.dirs),
+    ignoredDirs: dedupeDirs(config.ignoredDirs),
+  };
+  await atomicWriteFile(getConfigPath(homeDir), `${JSON.stringify(clean, null, 2)}\n`, 0o600);
+  return clean;
+}
+
+export async function loadRuntimeState(
+  homeDir = getHomeDir()
+): Promise<DaemonRuntimeState | null> {
+  try {
+    const raw = await fs.readFile(getStatePath(homeDir), 'utf8');
+    return JSON.parse(raw) as DaemonRuntimeState;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return null;
+    return null;
+  }
+}
+
+export async function saveRuntimeState(
+  state: DaemonRuntimeState,
+  homeDir = getHomeDir()
+): Promise<void> {
+  const safeState: DaemonRuntimeState = {
+    ...state,
+    lastError: state.lastError ? redactSensitive(state.lastError) : null,
+  };
+  await atomicWriteFile(getStatePath(homeDir), `${JSON.stringify(safeState, null, 2)}\n`, 0o600);
+}
+
+export async function appendRedactedLog(
+  level: 'INFO' | 'WARN' | 'ERROR',
+  message: string,
+  homeDir = getHomeDir()
+): Promise<void> {
+  const logPath = getLogPath(homeDir);
+  await fs.mkdir(path.dirname(logPath), { recursive: true });
+  const line = `${new Date().toISOString()} [${level}] ${redactSensitive(message).replace(/\r?\n/g, ' ')}\n`;
+  await fs.appendFile(logPath, line, { encoding: 'utf8', mode: 0o600 });
+}
+
+export async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function isDirectory(targetPath: string): Promise<boolean> {
+  try {
+    const st = await fs.stat(targetPath);
+    return st.isDirectory();
+  } catch {
+    return false;
+  }
+}

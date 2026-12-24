@@ -1,0 +1,37 @@
+{
+  "name": "agy-hub",
+  "version": "0.1.0",
+  "description": "Single-instance Antigravity Hub daemon manager, workspace auto-discovery, and native Antigravity Sidebar MCP App UI.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agy-hub": "./dist/cli/index.js"
+  },
+  "main": "./dist/cli/index.js",
+  "scripts": {
+    "build": "tsc && node scripts/build-mcp-app.mjs --strict && node scripts/build-ide-bridge.mjs",
+    "build:app": "node scripts/build-mcp-app.mjs --strict",
+    "build:bridge": "node scripts/build-ide-bridge.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "mcp": "tsx src/cli/index.ts mcp",
+    "install:agy-plugin": "node scripts/install-agy-plugin.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "commander": "^13.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "agy-hub-bridge",
+  "displayName": "AGY Hub Bridge",
+  "description": "Lightweight companion bridge for AGY Hub: reports open Antigravity IDE workspaces and executes native workbench.action.reloadWindow on demand without quitting the IDE.",
+  "version": "0.1.0",
+  "publisher": "agy-hub-local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "agyHubBridge.reloadWindow",
+        "title": "AGY Hub: Reload Window"
+      }
+    ]
+  }
+}

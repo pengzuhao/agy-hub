@@ -1,0 +1,144 @@
+export interface AgyHubConfig {
+  /** Local loopback port for the single shared agy --hub process (default 4400). */
+  port: number;
+  /** Value passed to --app_data_dir (default "antigravity" to share sessions with IDE/App). */
+  appDataDir: string;
+  /** Path to the official agy binary (default ~/.gemini/bin/agy). */
+  agyBinPath: string;
+  /** Managed absolute directory paths passed via repeatable --add-dir flags. */
+  dirs: string[];
+  /** Directories explicitly ignored by auto-discovery banners. */
+  ignoredDirs: string[];
+  /** Whether the daemon writes antigravity.serverUrl into Antigravity IDE settings.json on start. */
+  takeoverIde: boolean;
+  /** Automatically adopt newly discovered IDE workspaces and gracefully restart when no chat turn is running. */
+  autoAdoptOnIdle: boolean;
+  /** Keep Antigravity IDE sidebar isolated per window (group by Project + Current workspace filter). */
+  isolateByWorkspace: boolean;
+  /** Path to Antigravity IDE User settings.json. */
+  ideSettingsPath: string;
+  /** Polling interval (seconds) for health check and workspace discovery inside supervisor. */
+  pollIntervalSec: number;
+}
+
+export type DaemonRunState = 'running' | 'starting' | 'stopped' | 'degraded';
+
+export interface DaemonRuntimeState {
+  supervisorPid: number | null;
+  hubPid: number | null;
+  port: number;
+  startedAt: string | null;
+  hubStartedAt: string | null;
+  agyVersion: string | null;
+  serverVersion: string | null;
+  runningBinaryInode: number | null;
+  activeDirs: string[];
+  healthy: boolean;
+  lastHealthCheckAt: string | null;
+  lastError: string | null;
+  activeRunningConversations: number | null;
+  pendingAutoAdoptDirs: string[];
+  updatedAt: string;
+}
+
+export interface AgyHubProcessInfo {
+  pid: number;
+  port: number | null;
+  appDataDir: string | null;
+  dirs: string[];
+  startedAt: string;
+  command: string;
+  isManagedHub: boolean;
+  isStaleBinary: boolean;
+}
+
+export interface ManagedDirItem {
+  path: string;
+  exists: boolean;
+  inRunningHub: boolean;
+}
+
+export interface DiscoveredWorkspace {
+  path: string;
+  source: 'running-process' | 'ide-storage' | 'workspace-storage';
+  lastSeenAt: string | null;
+}
+
+export interface IdeSettingsStatus {
+  settingsPath: string;
+  exists: boolean;
+  parseError: string | null;
+  takeoverActive: boolean;
+  serverUrlMasked: string | null;
+  pointsToManagedPort: boolean;
+  defaultGroupByNone: boolean | null;
+}
+
+export interface LaunchdStatus {
+  label: string;
+  plistPath: string;
+  installed: boolean;
+  loaded: boolean;
+  pid: number | null;
+  detail: string | null;
+}
+
+export interface IdeBridgeWindow {
+  windowId: string;
+  pid: number;
+  dirs: string[];
+  hasServerUrl: boolean;
+  serverPort: number | null;
+  updatedAt: string;
+}
+
+export interface IdeBridgeStatus {
+  extensionId: string;
+  installed: boolean;
+  connectedWindows: IdeBridgeWindow[];
+}
+
+export interface SidebarIsolationStatus {
+  stateDbPath: string;
+  exists: boolean;
+  groupBy: string | null;
+  filters: string[];
+  currentWorkspaceFilter: boolean;
+  defaultGroupByNone: boolean | null;
+  isolated: boolean;
+  error: string | null;
+}
+
+export interface HubStatusSnapshot {
+  timestamp: string;
+  platform: string;
+  state: DaemonRunState;
+  config: AgyHubConfig;
+  runtime: DaemonRuntimeState | null;
+  launchd: LaunchdStatus;
+  ide: IdeSettingsStatus;
+  ideBridge: IdeBridgeStatus;
+  sidebarIsolation: SidebarIsolationStatus;
+  currentBinaryPath: string;
+  currentBinaryExists: boolean;
+  currentBinaryVersion: string | null;
+  currentBinaryInode: number | null;
+  binaryUpgradeAvailable: boolean;
+  processes: AgyHubProcessInfo[];
+  strayProcessCount: number;
+  managedDirs: ManagedDirItem[];
+  discoveredDirs: DiscoveredWorkspace[];
+  configNeedsRestart: boolean;
+}
+
+export interface LogReadResult {
+  logPath: string;
+  totalLines: number;
+  lines: string[];
+}
+
+export interface ActionResult {
+  ok: boolean;
+  message: string;
+  status?: HubStatusSnapshot;
+}

@@ -1,0 +1,12 @@
+{
+  "name": "agy-hub",
+  "displayName": "AGY Hub",
+  "version": "0.1.0",
+  "description": "Manage a single shared local agy --hub daemon across Antigravity IDE windows, inspect stray hub processes, auto-discover workspace directories, and toggle IDE takeover or instant rollback.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open AGY Hub to inspect the shared hub daemon status and stray IDE hub processes.",
+    "Check whether any newly opened Antigravity IDE workspaces are missing from the shared hub.",
+    "Show the recent redacted AGY Hub daemon logs and current IDE takeover status."
+  ]
+}

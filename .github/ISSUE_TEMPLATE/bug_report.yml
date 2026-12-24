@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a bug in AGY Hub (CLI, launchd supervisor, Sidebar MCP App, IDE Bridge, or sidebar isolation)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected Surface
+      options:
+        - CLI (agy-hub)
+        - macOS launchd / Daemon Supervisor
+        - Antigravity Plugin / Sidebar MCP App UI
+        - IDE Bridge VSIX / Window Reload
+        - IDE settings.json Takeover / Rollback
+        - Per-Window Sidebar Isolation (state.vscdb)
+        - Process / Workspace Scanners
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `agy-hub ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS version, Node.js version (`node -v`), `agy --version`, and AGY Hub version/commit.
+      placeholder: "macOS 15, Node v22.x, agy-hub 0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or `agy-hub status --json`
+      description: Redact any private directory paths or tokens before pasting (AGY Hub logs redact tokens automatically, but double-check custom paths).
+      render: text

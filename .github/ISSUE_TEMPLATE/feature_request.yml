@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose an enhancement to AGY Hub daemon supervision, workspace discovery, IDE Bridge, or Sidebar UI
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What multi-window Antigravity workflow friction or daemon management gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI, MCP App UI, IDE Bridge, or supervisor behavior you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional workarounds or trade-offs you considered.
