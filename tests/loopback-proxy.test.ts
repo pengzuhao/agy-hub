@@ -5,6 +5,7 @@ import {
   allocateFreeLoopbackPort,
   isAllowedLoopbackHost,
   isAllowedOrigin,
+  isCsrfBridgeAllowedPath,
   startLoopbackProxy,
   type LoopbackProxyHandle,
 } from '../src/daemon/loopback-proxy.js';
@@ -42,7 +43,10 @@ async function startMockHub(expectedCsrf: string): Promise<{
       return;
     }
 
-    if (req.url === '/exa.language_server_pb.LanguageServerService/GenerateCommitMessage') {
+    if (
+      req.url === '/exa.language_server_pb.LanguageServerService/GenerateCommitMessage' ||
+      req.url === '/product.v1.ConversationService/ListConversations'
+    ) {
       if (!csrf) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: 'unauthenticated', message: 'missing CSRF token' }));
@@ -58,7 +62,13 @@ async function startMockHub(expectedCsrf: string): Promise<{
         headers['Access-Control-Allow-Origin'] = req.headers.origin;
       }
       res.writeHead(200, headers);
-      res.end(JSON.stringify({ commitMessage: { commitMessageSummary: 'feat: test commit' } }));
+      res.end(
+        JSON.stringify(
+          req.url.includes('ConversationService')
+            ? { conversations: [] }
+            : { commitMessage: { commitMessageSummary: 'feat: test commit' } }
+        )
+      );
       return;
     }
 
@@ -143,6 +153,13 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     expect(isAllowedOrigin('vscode-webview://abc123', 4400)).toBe(true);
     expect(isAllowedOrigin('null', 4400)).toBe(false);
     expect(isAllowedOrigin('https://evil.example', 4400)).toBe(false);
+
+    expect(isCsrfBridgeAllowedPath('/exa.language_server_pb.LanguageServerService/GenerateCommitMessage')).toBe(true);
+    expect(isCsrfBridgeAllowedPath('/exa.language_server_pb.LanguageServerService/GetAuthStatus')).toBe(true);
+    expect(isCsrfBridgeAllowedPath('/product.v1.ConversationService/ListConversations')).toBe(false);
+    expect(isCsrfBridgeAllowedPath('/auth/mint')).toBe(false);
+    expect(isCsrfBridgeAllowedPath('/exa.language_server_pb.LanguageServerService/../product.v1.ConversationService/ListConversations')).toBe(false);
+    expect(isCsrfBridgeAllowedPath('/exa.language_server_pb.LanguageServerService/%2e%2e/foo')).toBe(false);
   });
 
   it('bridges per-window IDE CSRF tokens to the shared hub while rejecting missing CSRF and bad Origin/Host', async () => {
@@ -200,7 +217,35 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     );
     expect(upstream.receivedRequests.at(-1)?.origin).toBe(`http://127.0.0.1:${upstream.port}`);
 
-    // 4. Negative: Missing CSRF header is NOT auto-injected -> upstream rejects with 401
+    // 4. Negative: High-privilege ConversationService is NEVER CSRF-bridged for unknown tokens
+    const convForgedRes = await fetch(
+      `http://127.0.0.1:${listenPort}/product.v1.ConversationService/ListConversations`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-codeium-csrf-token': 'window-local-random-uuid',
+        },
+        body: '{}',
+      }
+    );
+    expect(convForgedRes.status).toBe(401);
+
+    // 4b. Positive: Authentic hubCsrfToken passes straight through to ConversationService
+    const convRealRes = await fetch(
+      `http://127.0.0.1:${listenPort}/product.v1.ConversationService/ListConversations`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-codeium-csrf-token': realHubCsrf,
+        },
+        body: '{}',
+      }
+    );
+    expect(convRealRes.status).toBe(200);
+
+    // 4c. Negative: Missing CSRF header is NOT auto-injected -> upstream rejects with 401
     const noCsrfRes = await fetch(
       `http://127.0.0.1:${listenPort}/exa.language_server_pb.LanguageServerService/GenerateCommitMessage`,
       {

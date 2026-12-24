@@ -114,19 +114,40 @@ function hasNonEmptyHeader(value: string | string[] | undefined): boolean {
   return false;
 }
 
+const BRIDGEABLE_RPC_PATH_RE = /^\/exa\.language_server_pb\.LanguageServerService\/[A-Za-z0-9_]+$/;
+
+/**
+ * Only Antigravity IDE's LanguageServerService ConnectRPC methods (GenerateCommitMessage,
+ * inline completions, GetAuthStatus, etc.) need per-window random CSRF bridging.
+ * High-privilege agent control APIs (e.g. ConversationService, /auth/mint) are NEVER
+ * bridged for unknown CSRF tokens.
+ */
+export function isCsrfBridgeAllowedPath(rawUrl: string | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  // Reject path-traversal or backslash tricks before URL normalization
+  const rawPath = rawUrl.split(/[?#]/, 1)[0] ?? '';
+  if (rawPath.includes('..') || rawPath.includes('\\') || rawPath.includes('%2e') || rawPath.includes('%2E')) {
+    return false;
+  }
+  return BRIDGEABLE_RPC_PATH_RE.test(rawPath);
+}
+
 /**
  * Builds forwarded request headers for the internal `agy --hub` process:
  * - Rewrites Host (and matching loopback Origin/Referer) to `127.0.0.1:<upstreamPort>`.
- * - Bridges per-window IDE CSRF headers (`x-codeium-csrf-token` / `x-antigravity-csrf-token`)
- *   to the shared hub's real in-memory CSRF token ONLY when the caller already presented
- *   a non-empty CSRF header (preserving custom-header CSRF protection).
+ * - Bridges per-window IDE CSRF headers (`x-codeium-csrf-token`) to the shared hub's real
+ *   in-memory CSRF token ONLY when:
+ *     1) it is a normal HTTP request (not WebSocket upgrade),
+ *     2) the request path is strictly under `/exa.language_server_pb.LanguageServerService/<Method>`, AND
+ *     3) the caller already presented a non-empty `x-codeium-csrf-token` header.
+ * - Requests carrying the real `hubCsrfToken` (e.g. authenticated Webview) pass through untouched.
  */
 export function buildUpstreamHeaders(
   incomingHeaders: http.IncomingHttpHeaders,
   listenPort: number,
   upstreamPort: number,
   hubCsrfToken: string,
-  options: { preserveUpgrade?: boolean } = {}
+  options: { preserveUpgrade?: boolean; requestUrl?: string } = {}
 ): http.OutgoingHttpHeaders {
   const out: http.OutgoingHttpHeaders = {};
   const hopByHop = new Set([
@@ -156,12 +177,8 @@ export function buildUpstreamHeaders(
   }
 
   const hasCodeiumCsrf = hasNonEmptyHeader(incomingHeaders['x-codeium-csrf-token']);
-  const hasAgyCsrf = hasNonEmptyHeader(incomingHeaders['x-antigravity-csrf-token']);
-  if (hasCodeiumCsrf || hasAgyCsrf) {
+  if (!options.preserveUpgrade && hasCodeiumCsrf && isCsrfBridgeAllowedPath(options.requestUrl)) {
     out['x-codeium-csrf-token'] = hubCsrfToken;
-    if (hasAgyCsrf) {
-      out['x-antigravity-csrf-token'] = hubCsrfToken;
-    }
   }
 
   return out;
@@ -224,7 +241,8 @@ export async function startLoopbackProxy(
       clientReq.headers,
       listenPort,
       upstreamPort,
-      hubCsrfToken
+      hubCsrfToken,
+      { requestUrl: clientReq.url }
     );
 
     const upstreamReq = http.request(
@@ -298,7 +316,7 @@ export async function startLoopbackProxy(
       listenPort,
       upstreamPort,
       hubCsrfToken,
-      { preserveUpgrade: true }
+      { preserveUpgrade: true, requestUrl: clientReq.url }
     );
 
     const upstreamSocket = net.connect({ host: '127.0.0.1', port: upstreamPort }, () => {
