@@ -117,5 +117,31 @@ conn.close()
     expect(after.currentWorkspaceFilter).toBe(true);
     expect(after.filters).toEqual(['scheduled', 'plugins', 'current_workspace']);
     expect(after.defaultGroupByNone).toBe(false);
+
+    // Disable isolation atomically and verify unrelated bucket keys (sidebarWidth) & filters remain intact
+    const disabledRes = await applySidebarIsolation({
+      enabled: false,
+      ideSettingsPath: settingsPath,
+      stateDbPath: dbPath,
+    });
+    expect(disabledRes.ok).toBe(true);
+    const afterDisable = await readSidebarIsolationStatus({
+      ideSettingsPath: settingsPath,
+      managedPort: 4400,
+      stateDbPath: dbPath,
+    });
+    expect(afterDisable.isolated).toBe(false);
+    expect(afterDisable.currentWorkspaceFilter).toBe(false);
+    expect(afterDisable.filters).toEqual(['scheduled', 'plugins']);
+
+    const rawRowAfter = execFileSync(
+      'sqlite3',
+      ['-readonly', dbPath, "SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';"],
+      { encoding: 'utf8' }
+    ).trim();
+    const parsedAfter = JSON.parse(rawRowAfter) as {
+      'antigravity-storage': Record<string, unknown>;
+    };
+    expect(parsedAfter['antigravity-storage'].sidebarWidth).toBe('298');
   });
 });

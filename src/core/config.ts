@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -63,15 +64,24 @@ export function getDefaultConfig(): AgyHubConfig {
 }
 
 /**
- * Redacts bootstrap tokens (#t=...), CSRF tokens, and bearer tokens before writing
- * any string to logs, runtime state, or MCP responses.
+ * Redacts bootstrap tokens (#t=...), query tokens, CSRF tokens, env secrets,
+ * JSON token fields, and bearer tokens before writing any string to logs,
+ * runtime state, or MCP responses.
  */
 export function redactSensitive(text: string): string {
   return text
     .replace(/(#t=)[^\s"'&<>]+/gi, '$1<REDACTED>')
-    .replace(/(--csrf_token[=\s]+)[^\s"'&]+/gi, '$1<REDACTED>')
-    .replace(/(x-(?:codeium|antigravity)-csrf-token\s*:\s*)[^\s"',}]+/gi, '$1<REDACTED>')
-    .replace(/("(?:csrfToken|bootstrapToken|token|accessToken)"\s*:\s*")[^"]+(")/gi, '$1<REDACTED>$2')
+    .replace(/([?&](?:t|token|csrf_token|access_token)=)[^\s"'&<>#]+/gi, '$1<REDACTED>')
+    .replace(/(--csrf[-_]token[=\s]+)[^\s"'&]+/gi, '$1<REDACTED>')
+    .replace(/(ANTIGRAVITY_SERVER_CSRF_TOKEN[=\s]+)[^\s"'&]+/g, '$1<REDACTED>')
+    .replace(
+      /("?x-(?:codeium|antigravity)-csrf-token"?\s*[:=]\s*"?)[^\s"',}]+/gi,
+      '$1<REDACTED>'
+    )
+    .replace(
+      /("(?:csrfToken|csrf_token|bootstrapToken|bootstrap_token|token|accessToken|access_token|refreshToken|refresh_token|idToken|id_token|apiKey|api_key|authorization)"\s*:\s*")[^"]*(")/gi,
+      '$1<REDACTED>$2'
+    )
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<REDACTED>');
 }
 
@@ -175,10 +185,17 @@ export async function loadConfig(homeDir = getHomeDir()): Promise<AgyHubConfig> 
 }
 
 export async function atomicWriteFile(filePath: string, content: string, mode = 0o600): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode });
-  await fs.rename(tmpPath, filePath);
+  const dirMode = mode === 0o600 ? 0o700 : undefined;
+  await fs.mkdir(path.dirname(filePath), dirMode ? { recursive: true, mode: dirMode } : { recursive: true });
+  const suffix = crypto.randomBytes(6).toString('hex');
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${suffix}`;
+  try {
+    await fs.writeFile(tmpPath, content, { encoding: 'utf8', mode });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 export async function saveConfig(
@@ -225,7 +242,7 @@ export async function appendRedactedLog(
   homeDir = getHomeDir()
 ): Promise<void> {
   const logPath = getLogPath(homeDir);
-  await fs.mkdir(path.dirname(logPath), { recursive: true });
+  await fs.mkdir(path.dirname(logPath), { recursive: true, mode: 0o700 });
   const line = `${new Date().toISOString()} [${level}] ${redactSensitive(message).replace(/\r?\n/g, ' ')}\n`;
   await fs.appendFile(logPath, line, { encoding: 'utf8', mode: 0o600 });
 }

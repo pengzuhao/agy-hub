@@ -7,21 +7,22 @@ const SERVER_URL_KEY = 'antigravity.serverUrl';
 const GROUP_BY_NONE_KEY = 'antigravity.defaultGroupByNone';
 
 /**
- * Strips single-line/block comments and trailing commas for safe JSONC parsing
- * without corrupting string literals (such as http:// URLs).
+ * Strips UTF-8 BOM, single-line/block comments, and trailing commas for safe JSONC parsing
+ * without corrupting string literals (such as http:// URLs or strings containing `,}` / `,]`).
  */
 export function parseJsoncObject(raw: string): Record<string, unknown> {
-  let out = '';
+  const input = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  let strippedComments = '';
   let inString = false;
   let escape = false;
   let i = 0;
 
-  while (i < raw.length) {
-    const ch = raw[i];
-    const next = raw[i + 1];
+  while (i < input.length) {
+    const ch = input[i];
+    const next = input[i + 1];
 
     if (inString) {
-      out += ch;
+      strippedComments += ch;
       if (escape) {
         escape = false;
       } else if (ch === '\\') {
@@ -35,33 +36,69 @@ export function parseJsoncObject(raw: string): Record<string, unknown> {
 
     if (ch === '"') {
       inString = true;
-      out += ch;
+      strippedComments += ch;
       i++;
       continue;
     }
 
     if (ch === '/' && next === '/') {
       i += 2;
-      while (i < raw.length && raw[i] !== '\n') i++;
+      while (i < input.length && input[i] !== '\n') i++;
       continue;
     }
 
     if (ch === '/' && next === '*') {
       i += 2;
-      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i++;
       i += 2;
       continue;
     }
 
-    out += ch;
+    strippedComments += ch;
     i++;
   }
 
-  // Remove trailing commas before } or ]
-  const withoutTrailingCommas = out.replace(/,(\s*[}\]])/g, '$1').trim();
-  if (!withoutTrailingCommas) return {};
+  // String-aware trailing comma removal before } or ]
+  let out = '';
+  inString = false;
+  escape = false;
+  for (let idx = 0; idx < strippedComments.length; idx++) {
+    const ch = strippedComments[idx];
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
 
-  const parsed = JSON.parse(withoutTrailingCommas) as unknown;
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === ',') {
+      let look = idx + 1;
+      while (look < strippedComments.length && /\s/.test(strippedComments[look])) {
+        look++;
+      }
+      if (strippedComments[look] === '}' || strippedComments[look] === ']') {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  const trimmed = out.trim();
+  if (!trimmed) return {};
+
+  const parsed = JSON.parse(trimmed) as unknown;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('settings.json root must be a JSON object.');
   }
@@ -71,6 +108,7 @@ export function parseJsoncObject(raw: string): Record<string, unknown> {
 function isPointingToPort(urlStr: string, managedPort: number): boolean {
   try {
     const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const hostOk = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
     const portNum = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
     return hostOk && portNum === managedPort;
@@ -156,6 +194,14 @@ export async function applyIdeServerUrl(
     parsedUrl = new URL(trimmed);
   } catch {
     throw new Error('Refusing to write invalid serverUrl into settings.json.');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(
+      `Refusing to write unsupported serverUrl protocol "${parsedUrl.protocol}" into settings.json.`
+    );
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('Refusing to write serverUrl containing embedded credentials into settings.json.');
   }
   if (parsedUrl.hostname !== '127.0.0.1' && parsedUrl.hostname !== 'localhost') {
     throw new Error(

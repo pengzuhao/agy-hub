@@ -84,48 +84,80 @@ async function readGlobalStorageRow(dbPath: string): Promise<string | null> {
     'sqlite3',
     [
       '-readonly',
+      '-cmd',
+      '.timeout 3000',
       dbPath,
       `SELECT value FROM ItemTable WHERE key = '${STORAGE_ROW_KEY}';`,
     ],
-    { timeout: 4000, maxBuffer: 4 * 1024 * 1024 }
+    { timeout: 5000, maxBuffer: 4 * 1024 * 1024 }
   );
   const trimmed = stdout.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
 
-async function writeGlobalStorageRow(dbPath: string, serializedJson: string): Promise<void> {
-  // Use python3 sqlite3 module (parameterized query + busy_timeout) to avoid any SQL escaping risk
+/**
+ * Atomically reads, transforms, and updates the `google.google-antigravity` ItemTable row
+ * inside a single `BEGIN IMMEDIATE` transaction so concurrent IDE writes to unrelated keys
+ * are never clobbered.
+ */
+async function updateSidebarIsolationAtomic(dbPath: string, enabled: boolean): Promise<void> {
   const script = `
-import sqlite3, sys
+import json, sqlite3, sys
 db_path = sys.argv[1]
-key = sys.argv[2]
-val = sys.stdin.read()
+row_key = sys.argv[2]
+bucket_key = sys.argv[3]
+enabled = sys.argv[4] == "1"
+
 conn = sqlite3.connect(db_path, timeout=5.0)
 try:
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("BEGIN IMMEDIATE")
-    cur = conn.execute("UPDATE ItemTable SET value = ? WHERE key = ?", (val, key))
-    if cur.rowcount == 0:
-        conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", (key, val))
+    cur = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (row_key,))
+    row = cur.fetchone()
+    root = {}
+    if row and row[0] is not None:
+        raw = row[0].decode("utf-8") if isinstance(row[0], (bytes, bytearray)) else str(row[0])
+        if raw.strip():
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                root = parsed
+
+    prev_bucket = root.get(bucket_key)
+    bucket = dict(prev_bucket) if isinstance(prev_bucket, dict) else {}
+
+    filters = ["scheduled", "plugins"]
+    raw_filter = bucket.get("projectsFilterBy")
+    if isinstance(raw_filter, str) and raw_filter.strip():
+        try:
+            parsed_filters = json.loads(raw_filter)
+            if isinstance(parsed_filters, list):
+                filters = [x for x in parsed_filters if isinstance(x, str) and len(x) > 0]
+        except Exception:
+            filters = ["scheduled", "plugins"]
+
+    if enabled:
+        if "current_workspace" not in filters:
+            filters.append("current_workspace")
+        bucket["projectsGroupBy"] = "project"
+    else:
+        filters = [f for f in filters if f != "current_workspace"]
+
+    bucket["projectsFilterBy"] = json.dumps(filters, separators=(",", ":"))
+    root[bucket_key] = bucket
+    serialized = json.dumps(root, separators=(",", ":"))
+
+    upd = conn.execute("UPDATE ItemTable SET value = ? WHERE key = ?", (serialized, row_key))
+    if upd.rowcount == 0:
+        conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", (row_key, serialized))
     conn.commit()
 finally:
     conn.close()
 `;
-  await new Promise<void>((resolve, reject) => {
-    const child = execFile(
-      'python3',
-      ['-c', script, dbPath, STORAGE_ROW_KEY],
-      { timeout: 8000 },
-      (err, _stdout, stderr) => {
-        if (err) {
-          reject(new Error(stderr?.trim() || err.message));
-        } else {
-          resolve();
-        }
-      }
-    );
-    child.stdin?.end(serializedJson, 'utf8');
-  });
+  await execFileAsync(
+    'python3',
+    ['-c', script, dbPath, STORAGE_ROW_KEY, STORAGE_BUCKET_KEY, enabled ? '1' : '0'],
+    { timeout: 8000 }
+  );
 }
 
 export async function readSidebarIsolationStatus(options: {
@@ -231,19 +263,7 @@ export async function applySidebarIsolation(options: {
   }
 
   try {
-    const rawRow = await readGlobalStorageRow(dbPath);
-    const rootObj: Record<string, unknown> = rawRow
-      ? (JSON.parse(rawRow) as Record<string, unknown>)
-      : {};
-    const prevBucket =
-      rootObj[STORAGE_BUCKET_KEY] &&
-      typeof rootObj[STORAGE_BUCKET_KEY] === 'object' &&
-      !Array.isArray(rootObj[STORAGE_BUCKET_KEY])
-        ? (rootObj[STORAGE_BUCKET_KEY] as Record<string, unknown>)
-        : {};
-
-    rootObj[STORAGE_BUCKET_KEY] = applyIsolationToStorageBucket(prevBucket, options.enabled);
-    await writeGlobalStorageRow(dbPath, JSON.stringify(rootObj));
+    await updateSidebarIsolationAtomic(dbPath, options.enabled);
     return { ok: true, error: null };
   } catch (err: unknown) {
     return {

@@ -26,7 +26,7 @@
 
 ## Important Caveats
 
-- Antigravity IDE itself requires `antigravity.serverUrl` (including its local loopback `#t=` bootstrap token) inside `~/Library/Application Support/Antigravity IDE/User/settings.json` while takeover mode is active. Protect your user account with macOS FileVault and standard home-directory permissions.
+- Antigravity IDE requires `antigravity.serverUrl` inside `~/Library/Application Support/Antigravity IDE/User/settings.json` while takeover mode is active. AGY Hub writes only a clean, fragment-free loopback proxy URL (`http://127.0.0.1:<port>`, without any `#t=` bootstrap token) and keeps the shared hub's CSRF token strictly in process memory. Protect your user account with macOS FileVault and standard home-directory permissions.
 - Running `agy-hub rollback` or `agy-hub stop` immediately removes `antigravity.serverUrl` from `settings.json`.
 
 ## Reporting a Vulnerability

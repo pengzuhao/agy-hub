@@ -105,16 +105,33 @@ async function startMockHub(expectedCsrf: string): Promise<{
       const sampleBundle =
         'function AKe(){return Tie(b=>{window.parent.postMessage({...b,source:"antigravity-iframe"},"*")},()=>{});}';
       const gz = zlib.gzipSync(Buffer.from(sampleBundle, 'utf8'));
-      res.writeHead(200, {
+      const headers: http.OutgoingHttpHeaders = {
         'Content-Type': 'text/javascript; charset=utf-8',
         'Content-Encoding': 'gzip',
+        'Cache-Control': 'public, max-age=600',
         ETag: '"abc123"',
-      });
+      };
+      if (typeof req.headers.origin === 'string') {
+        headers['Access-Control-Allow-Origin'] = req.headers.origin;
+      }
+      res.writeHead(200, headers);
       res.end(gz);
       return;
     }
 
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url === '/reset-mid-stream') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
+      res.write('partial');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 10);
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      ETag: '"orig-html-etag"',
+    });
     res.end('<html><head><title>Antigravity</title></head><body>hub</body></html>');
   });
 
@@ -193,7 +210,11 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     expect(isAllowedOrigin(undefined, 4400)).toBe(true);
     expect(isAllowedOrigin('http://127.0.0.1:4400', 4400)).toBe(true);
     expect(isAllowedOrigin('vscode-webview://abc123', 4400)).toBe(true);
+    expect(isAllowedOrigin('vscode-file://vscode-app', 4400)).toBe(true);
+    expect(isAllowedOrigin('', 4400)).toBe(false);
+    expect(isAllowedOrigin('   ', 4400)).toBe(false);
     expect(isAllowedOrigin('null', 4400)).toBe(false);
+    expect(isAllowedOrigin('vscode-webview://evil.example/path', 4400)).toBe(false);
     expect(isAllowedOrigin('https://evil.example', 4400)).toBe(false);
 
     expect(isCsrfBridgeAllowedPath('/exa.language_server_pb.LanguageServerService/GenerateCommitMessage')).toBe(true);
@@ -423,6 +444,24 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
         activeWindowDirs: ['/tmp/b-repo', '/tmp/a-repo'],
       })
     ).toEqual({ allow: false, reason: 'orphan-suppressed-other-window' });
+
+    // Root "/" ancestor match works cleanly
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/devops/agy-pet'],
+        windowWorkspace: 'file:///',
+        activeWindowDirs: ['/'],
+      })
+    ).toEqual({ allow: true, reason: 'ancestor-match' });
+
+    // Multi-workspace conversation: parent stays allowed when one subdir has no dedicated open window
+    expect(
+      evaluateNotificationOwnership({
+        cascadeWorkspaces: ['file:///tmp/devops/agy-pet', 'file:///tmp/devops/unopened'],
+        windowWorkspace: 'file:///tmp/devops',
+        activeWindowDirs: ['/tmp/devops', '/tmp/devops/agy-pet'],
+      })
+    ).toEqual({ allow: true, reason: 'ancestor-match' });
   });
 
   it('injects notification guard for IDE webviews, patches main.js, and answers should-notify accurately', async () => {
@@ -439,12 +478,15 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     });
     cleanups.push(() => proxy.close());
 
-    // 1. IDE sidebar HTML request gets guard script injected
-    const ideHtml = await (
-      await fetch(
-        `http://127.0.0.1:${listenPort}/?extensionView=true&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-a')}`
-      )
-    ).text();
+    // 1. IDE sidebar HTML request gets guard script injected, strips ETag, and sets Cache-Control: no-store
+    const ideHtmlRes = await fetch(
+      `http://127.0.0.1:${listenPort}/?extensionView=true&workspaceUri=${encodeURIComponent('file:///tmp/devops/repo-a')}`,
+      { headers: { 'If-None-Match': '"orig-html-etag"' } }
+    );
+    expect(ideHtmlRes.status).toBe(200);
+    expect(ideHtmlRes.headers.get('etag')).toBeNull();
+    expect(ideHtmlRes.headers.get('cache-control')).toBe('no-store');
+    const ideHtml = await ideHtmlRes.text();
     expect(ideHtml).toContain('data-agy-hub-guard="1"');
     expect(ideHtml).toContain('__AGY_HUB_POST_PARENT__');
 
@@ -452,13 +494,37 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     const plainHtml = await (await fetch(`http://127.0.0.1:${listenPort}/`)).text();
     expect(plainHtml).not.toContain('data-agy-hub-guard="1"');
 
-    // 3. main.js patches the single antigravity-iframe postMessage site and updates ETag
-    const mainJsRes = await fetch(`http://127.0.0.1:${listenPort}/main.js?v=test1`);
-    expect(mainJsRes.status).toBe(200);
-    expect(mainJsRes.headers.get('etag')).toBe('"abc123-agyhub1"');
-    const mainJsText = await mainJsRes.text();
+    // 3. Concurrent main.js requests coalesce to a single upstream fetch and preserve Cache-Control & ACAO
+    const beforeMainJsCount = upstream.receivedRequests.filter((r) => r.url.startsWith('/main.js')).length;
+    const [mainJsRes1, mainJsRes2] = await Promise.all([
+      fetch(`http://127.0.0.1:${listenPort}/main.js?v=test1`, {
+        headers: { Origin: `http://127.0.0.1:${listenPort}` },
+      }),
+      fetch(`http://127.0.0.1:${listenPort}/main.js?v=test1`, {
+        headers: { Origin: `http://127.0.0.1:${listenPort}` },
+      }),
+    ]);
+    const afterMainJsCount = upstream.receivedRequests.filter((r) => r.url.startsWith('/main.js')).length;
+    expect(afterMainJsCount - beforeMainJsCount).toBe(1);
+    expect(mainJsRes1.status).toBe(200);
+    expect(mainJsRes2.status).toBe(200);
+    expect(mainJsRes1.headers.get('etag')).toBe('"abc123-agyhub1"');
+    expect(mainJsRes1.headers.get('cache-control')).toBe('public, max-age=600');
+    expect(mainJsRes2.headers.get('access-control-allow-origin')).toBe(`http://127.0.0.1:${listenPort}`);
+    const mainJsText = await mainJsRes1.text();
     expect(mainJsText).toContain('window.__AGY_HUB_POST_PARENT__');
     expect(patchMainJsForNotificationGuard('no match here').patched).toBe(false);
+
+    // 3b. Prefix-similar path `/__agy_hub__/should-notify-extra` is NOT hijacked by should-notify
+    const extraPathText = await (
+      await fetch(`http://127.0.0.1:${listenPort}/__agy_hub__/should-notify-extra`)
+    ).text();
+    expect(extraPathText).toContain('<html>');
+
+    // 3c. Abrupt upstream mid-stream reset does NOT crash the proxy
+    await fetch(`http://127.0.0.1:${listenPort}/reset-mid-stream`).then((r) => r.text()).catch(() => {});
+    const healthAfterReset = await fetch(`http://127.0.0.1:${listenPort}/healthz`);
+    expect(healthAfterReset.status).toBe(200);
 
     // 4. should-notify allows matching workspace, blocks unrelated workspace, inherits parent for subagents
     const allowRes = await (

@@ -59,9 +59,11 @@ export function parsePsOutput(
     const startedAt = match[2];
     const command = match[3];
 
-    // Match only `agy --hub` processes (never mic-serve, never agy-hub node daemon itself)
-    if (!/(?:^|\/)agy\s+.*--hub\b/.test(command)) continue;
-    if (command.includes('mic-serve')) continue;
+    // Match ONLY when `agy` is the actual executable (argv[0]) with a standalone `--hub` flag
+    // (never `mic-serve`, never `grep /path/to/agy --hub`, never `--hub-port` alone, never agy-hub daemon).
+    if (!/^(?:(?:\/|\.\.?\/|~\/)\S*\/)?agy\s+/.test(command)) continue;
+    if (!/(?:^|\s)--hub(?=\s|$)/.test(command)) continue;
+    if (/(?:^|\s)mic-serve(?=\s|$)/.test(command)) continue;
 
     const parsed = parseAgyHubCommandArgs(command);
     results.push({
@@ -107,22 +109,31 @@ export async function getBinaryInfo(
 async function getProcessBinaryInode(pid: number): Promise<number | null> {
   if (process.platform !== 'darwin') return null;
   try {
-    const { stdout } = await execFileAsync('lsof', ['-p', String(pid), '-F', 'in'], {
-      timeout: 3000,
-    });
+    const { stdout } = await execFileAsync(
+      'lsof',
+      ['-a', '-n', '-P', '-d', 'txt', '-p', String(pid), '-F', 'in'],
+      { timeout: 3000 }
+    );
     let currentInode: number | null = null;
+    let firstExecutableInode: number | null = null;
     for (const line of stdout.split(/\r?\n/)) {
       if (line.startsWith('i')) {
         const val = Number(line.slice(1));
-        currentInode = Number.isFinite(val) ? val : null;
-      } else if (line.startsWith('n') && line.endsWith('/agy')) {
-        return currentInode;
+        currentInode = Number.isFinite(val) && val > 0 ? val : null;
+      } else if (line.startsWith('n') && currentInode !== null) {
+        const mappedPath = line.slice(1);
+        if (mappedPath.endsWith('/agy') || mappedPath.endsWith('/antigravity')) {
+          return currentInode;
+        }
+        if (firstExecutableInode === null && !mappedPath.startsWith('/usr/lib/')) {
+          firstExecutableInode = currentInode;
+        }
       }
     }
+    return firstExecutableInode;
   } catch {
     return null;
   }
-  return null;
 }
 
 export async function scanAgyHubProcesses(
@@ -134,6 +145,7 @@ export async function scanAgyHubProcesses(
     const res = await execFileAsync('ps', ['-Ao', 'pid=,lstart=,command='], {
       timeout: 5000,
       maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: 'C' },
     });
     stdout = res.stdout;
   } catch {

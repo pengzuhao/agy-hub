@@ -25,6 +25,7 @@ let currentStatus: HubStatusSnapshot | null = null;
 let currentLogs: LogReadResult | null = null;
 let activeTab: TabName = 'overview';
 let busy = false;
+let logsFetching = false;
 let toastTimer: number | null = null;
 let logPollTimer: number | null = null;
 
@@ -39,7 +40,8 @@ function escapeHtml(text: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function formatDuration(isoTime: string | null | undefined): string {
@@ -73,9 +75,20 @@ function showToast(message: string, kind: 'ok' | 'err' | 'info' = 'info') {
 
 function setBusy(nextBusy: boolean) {
   busy = nextBusy;
-  document.querySelectorAll<HTMLButtonElement>('button[data-lockable], #btn-primary-daemon, #btn-reload-ide, #btn-stop, #btn-rollback, #btn-refresh, #btn-save-port, #btn-cleanup-all, #btn-adopt-all').forEach((b) => {
-    b.disabled = nextBusy;
-  });
+  document
+    .querySelectorAll<HTMLButtonElement>(
+      'button[data-lockable], button[data-action], #form-add-dir button, #btn-primary-daemon, #btn-reload-ide, #btn-stop, #btn-rollback, #btn-refresh, #btn-save-port, #btn-cleanup-all, #btn-adopt-all, #btn-clear-logs'
+    )
+    .forEach((b) => {
+      b.disabled = nextBusy;
+    });
+  document
+    .querySelectorAll<HTMLInputElement>(
+      '#toggle-takeover, #toggle-isolation, #toggle-autoadopt'
+    )
+    .forEach((inp) => {
+      inp.disabled = nextBusy;
+    });
   if (!nextBusy && currentStatus) {
     el<HTMLButtonElement>('btn-stop').disabled =
       currentStatus.state === 'stopped' && !currentStatus.launchd.loaded;
@@ -446,11 +459,15 @@ async function refreshStatus(silent = false) {
 }
 
 async function refreshLogs() {
+  if (logsFetching) return;
+  logsFetching = true;
   try {
     const res = await callTool('app_get_logs', { lines: 250 });
     if (res.logs) renderLogs(res.logs);
   } catch (err) {
     el<HTMLPreElement>('log-viewer').textContent = `日志读取失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    logsFetching = false;
   }
 }
 
@@ -458,7 +475,7 @@ function startLogPolling() {
   stopLogPolling();
   if (!el<HTMLInputElement>('toggle-log-poll').checked) return;
   logPollTimer = window.setInterval(() => {
-    if (activeTab === 'logs') void refreshLogs();
+    if (activeTab === 'logs' && !document.hidden) void refreshLogs();
   }, 5000);
 }
 
@@ -470,11 +487,18 @@ function stopLogPolling() {
 }
 
 async function runAction(fn: () => Promise<ToolStructuredResponse>) {
-  if (busy) return;
+  if (busy) {
+    if (currentStatus) renderStatus(currentStatus);
+    return;
+  }
   setBusy(true);
+  let statusUpdated = false;
   try {
     const res = await fn();
-    if (res.status) renderStatus(res.status);
+    if (res.status) {
+      renderStatus(res.status);
+      statusUpdated = true;
+    }
     const ok = res.ok !== false;
     if (res.message) {
       showToast(res.message, ok ? 'ok' : 'err');
@@ -485,6 +509,9 @@ async function runAction(fn: () => Promise<ToolStructuredResponse>) {
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), 'err');
   } finally {
+    if (!statusUpdated && currentStatus) {
+      renderStatus(currentStatus);
+    }
     setBusy(false);
   }
 }
@@ -577,6 +604,20 @@ function bindEvents() {
 
   el<HTMLInputElement>('toggle-log-poll').addEventListener('change', () => {
     if (activeTab === 'logs') startLogPolling();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && activeTab === 'logs' && el<HTMLInputElement>('toggle-log-poll').checked) {
+      void refreshLogs();
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    stopLogPolling();
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
   });
 
   el('btn-refresh-logs').addEventListener('click', () => void refreshLogs());

@@ -89,16 +89,19 @@ export function isAllowedLoopbackHost(
   return false;
 }
 
+const VSCODE_ORIGIN_RE = /^vscode-(?:webview|file):\/\/[a-z0-9._-]+$/;
+
 /**
  * Strict Origin header validation to block cross-site browser requests (including
- * sandboxed `Origin: null` iframes) while allowing local IDE webviews and same-origin UI.
- * Node.js RPC clients (e.g. Antigravity IDE extension host) omit Origin altogether.
+ * empty `Origin:` and sandboxed `Origin: null` iframes) while allowing local IDE
+ * webviews and same-origin UI. Node.js RPC clients (e.g. Antigravity IDE extension
+ * host) omit Origin altogether (`undefined`).
  */
 export function isAllowedOrigin(
   originHeader: string | undefined,
   listenPort: number
 ): boolean {
-  if (originHeader === undefined || originHeader === '') return true;
+  if (originHeader === undefined) return true;
   const normalized = originHeader.trim().toLowerCase();
   if (!normalized || normalized === 'null') return false;
   if (
@@ -108,7 +111,7 @@ export function isAllowedOrigin(
   ) {
     return true;
   }
-  if (normalized.startsWith('vscode-webview://') || normalized.startsWith('vscode-file://')) {
+  if (VSCODE_ORIGIN_RE.test(normalized)) {
     return true;
   }
   return false;
@@ -154,7 +157,9 @@ export function isCsrfBridgeAllowedPath(rawUrl: string | undefined): boolean {
 }
 
 function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {
-  return childPath === parentPath || childPath.startsWith(`${parentPath}/`);
+  if (childPath === parentPath) return true;
+  if (parentPath === '/') return childPath.startsWith('/');
+  return childPath.startsWith(`${parentPath}/`);
 }
 
 /**
@@ -203,7 +208,7 @@ export function evaluateNotificationOwnership(options: {
   // 2. Ancestor window match (e.g. window on /devops, conversation on /devops/agy-pet)
   const matchedSubdirs = cascadeDirs.filter((cd) => isPathInsideOrEqual(cd, windowDir));
   if (matchedSubdirs.length > 0) {
-    const hasMoreSpecificOpenWindow = matchedSubdirs.some((cd) =>
+    const allCoveredByMoreSpecificWindow = matchedSubdirs.every((cd) =>
       normalizedActive.some(
         (otherDir) =>
           otherDir !== windowDir &&
@@ -211,7 +216,7 @@ export function evaluateNotificationOwnership(options: {
           isPathInsideOrEqual(cd, otherDir)
       )
     );
-    if (hasMoreSpecificOpenWindow) {
+    if (allCoveredByMoreSpecificWindow) {
       return { allow: false, reason: 'more-specific-window-open' };
     }
     return { allow: true, reason: 'ancestor-match' };
@@ -421,10 +426,22 @@ export async function startLoopbackProxy(
   let trajectoryFetchInFlight: Promise<Map<string, TrajectoryEntry>> | null = null;
   const TRAJECTORY_CACHE_TTL_MS = 2500;
 
-  // Bounded cache (max 2 versioned URLs) of patched main.js buffers
-  const patchedMainJsCache = new Map<
+  // Bounded cache (max 2 versioned URLs) of patched main.js buffers + in-flight coalescing
+  interface PatchedMainJsEntry {
+    raw: Buffer;
+    gzipped: Buffer;
+    etag?: string;
+    contentType: string;
+    cacheControl?: string;
+    upstreamAcao?: string;
+  }
+  const patchedMainJsCache = new Map<string, PatchedMainJsEntry>();
+  const patchedMainJsInFlight = new Map<
     string,
-    { raw: Buffer; gzipped: Buffer; etag?: string; contentType: string }
+    Promise<
+      | { kind: 'ok'; entry: PatchedMainJsEntry }
+      | { kind: 'passthrough'; status: number; headers: http.IncomingHttpHeaders; body: Buffer }
+    >
   >();
   const PATCHED_ETAG_SUFFIX = '-agyhub1';
 
@@ -559,139 +576,198 @@ export async function startLoopbackProxy(
     }
   };
 
+  const sendCachedMainJs = (
+    clientReq: http.IncomingMessage,
+    clientRes: http.ServerResponse,
+    entry: PatchedMainJsEntry,
+    callerOrigin: string | undefined
+  ): void => {
+    if (entry.etag && clientReq.headers['if-none-match'] === entry.etag) {
+      clientRes.writeHead(304, { ETag: entry.etag });
+      clientRes.end();
+      return;
+    }
+    const acceptsGzip = String(clientReq.headers['accept-encoding'] || '')
+      .toLowerCase()
+      .includes('gzip');
+    const body = acceptsGzip ? entry.gzipped : entry.raw;
+    const headers: http.OutgoingHttpHeaders = {
+      'Content-Type': entry.contentType,
+      'Content-Length': String(body.byteLength),
+      Vary: 'Accept-Encoding',
+    };
+    if (entry.cacheControl) headers['Cache-Control'] = entry.cacheControl;
+    if (acceptsGzip) headers['Content-Encoding'] = 'gzip';
+    if (entry.etag) headers.ETag = entry.etag;
+    if (entry.upstreamAcao) {
+      headers['Access-Control-Allow-Origin'] =
+        callerOrigin && isSameLoopbackOrigin(entry.upstreamAcao, upstreamPort)
+          ? callerOrigin
+          : entry.upstreamAcao;
+    }
+    clientRes.writeHead(200, headers);
+    clientRes.end(body);
+  };
+
+  const fetchAndPatchMainJs = (
+    cacheKey: string,
+    incomingHeaders: http.IncomingHttpHeaders
+  ): Promise<
+    | { kind: 'ok'; entry: PatchedMainJsEntry }
+    | { kind: 'passthrough'; status: number; headers: http.IncomingHttpHeaders; body: Buffer }
+  > => {
+    const existing = patchedMainJsInFlight.get(cacheKey);
+    if (existing) return existing;
+
+    const task = new Promise<
+      | { kind: 'ok'; entry: PatchedMainJsEntry }
+      | { kind: 'passthrough'; status: number; headers: http.IncomingHttpHeaders; body: Buffer }
+    >((resolve, reject) => {
+      const forwardedHeaders = buildUpstreamHeaders(
+        incomingHeaders,
+        listenPort,
+        upstreamPort,
+        hubCsrfToken,
+        { requestUrl: cacheKey }
+      );
+      delete forwardedHeaders['if-none-match'];
+      delete forwardedHeaders['if-modified-since'];
+      forwardedHeaders['accept-encoding'] = 'gzip, identity';
+
+      const upstreamReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: upstreamPort,
+          method: 'GET',
+          path: cacheKey,
+          headers: forwardedHeaders,
+          agent: false,
+          timeout: 15000,
+        },
+        (upstreamRes) => {
+          void (async () => {
+            try {
+              const rawBuf = await collectStreamBuffer(upstreamRes);
+              const status = upstreamRes.statusCode ?? 502;
+              if (status !== 200) {
+                resolve({
+                  kind: 'passthrough',
+                  status,
+                  headers: upstreamRes.headers,
+                  body: rawBuf,
+                });
+                return;
+              }
+
+              const encoding = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
+              const plainBuf = encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf;
+              const plainText = plainBuf.toString('utf8');
+              const { code, patched } = patchMainJsForNotificationGuard(plainText);
+              const finalRaw = patched ? Buffer.from(code, 'utf8') : plainBuf;
+              const finalGzipped = patched
+                ? await gzipAsync(finalRaw)
+                : encoding === 'gzip'
+                  ? rawBuf
+                  : await gzipAsync(finalRaw);
+              const contentType =
+                typeof upstreamRes.headers['content-type'] === 'string'
+                  ? upstreamRes.headers['content-type']
+                  : 'text/javascript; charset=utf-8';
+              const upstreamEtag =
+                typeof upstreamRes.headers.etag === 'string'
+                  ? upstreamRes.headers.etag
+                  : undefined;
+              const finalEtag = patched
+                ? appendEtagSuffix(upstreamEtag, PATCHED_ETAG_SUFFIX)
+                : upstreamEtag;
+              const cacheControl =
+                typeof upstreamRes.headers['cache-control'] === 'string'
+                  ? upstreamRes.headers['cache-control']
+                  : undefined;
+              const upstreamAcao =
+                typeof upstreamRes.headers['access-control-allow-origin'] === 'string'
+                  ? upstreamRes.headers['access-control-allow-origin']
+                  : undefined;
+
+              const entry: PatchedMainJsEntry = {
+                raw: finalRaw,
+                gzipped: finalGzipped,
+                etag: finalEtag,
+                contentType,
+                cacheControl,
+                upstreamAcao,
+              };
+
+              if (patchedMainJsCache.size >= 2) {
+                const oldestKey = patchedMainJsCache.keys().next().value;
+                if (oldestKey !== undefined) patchedMainJsCache.delete(oldestKey);
+              }
+              patchedMainJsCache.set(cacheKey, entry);
+              resolve({ kind: 'ok', entry });
+            } catch (err) {
+              reject(err);
+            }
+          })();
+        }
+      );
+
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Upstream timeout fetching main.js'));
+      });
+      upstreamReq.on('error', reject);
+      upstreamReq.end();
+    }).finally(() => {
+      patchedMainJsInFlight.delete(cacheKey);
+    });
+
+    patchedMainJsInFlight.set(cacheKey, task);
+    return task;
+  };
+
   const handlePatchedMainJs = async (
     clientReq: http.IncomingMessage,
     clientRes: http.ServerResponse,
     callerOrigin: string | undefined
   ): Promise<void> => {
     const cacheKey = clientReq.url || '/main.js';
-    const acceptsGzip = String(clientReq.headers['accept-encoding'] || '')
-      .toLowerCase()
-      .includes('gzip');
-
     const cached = patchedMainJsCache.get(cacheKey);
     if (cached) {
-      if (cached.etag && clientReq.headers['if-none-match'] === cached.etag) {
-        clientRes.writeHead(304, { ETag: cached.etag });
-        clientRes.end();
-        return;
-      }
-      const body = acceptsGzip ? cached.gzipped : cached.raw;
-      const headers: http.OutgoingHttpHeaders = {
-        'Content-Type': cached.contentType,
-        'Content-Length': String(body.byteLength),
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        Vary: 'Accept-Encoding',
-      };
-      if (acceptsGzip) headers['Content-Encoding'] = 'gzip';
-      if (cached.etag) headers.ETag = cached.etag;
-      clientRes.writeHead(200, headers);
-      clientRes.end(body);
+      sendCachedMainJs(clientReq, clientRes, cached, callerOrigin);
       return;
     }
 
-    const forwardedHeaders = buildUpstreamHeaders(
-      clientReq.headers,
-      listenPort,
-      upstreamPort,
-      hubCsrfToken,
-      { requestUrl: clientReq.url }
-    );
-    delete forwardedHeaders['if-none-match'];
-    delete forwardedHeaders['if-modified-since'];
-    forwardedHeaders['accept-encoding'] = 'gzip, identity';
-
-    const upstreamReq = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: upstreamPort,
-        method: 'GET',
-        path: cacheKey,
-        headers: forwardedHeaders,
-        agent: false,
-      },
-      async (upstreamRes) => {
-        try {
-          const rawBuf = await collectStreamBuffer(upstreamRes);
-          const status = upstreamRes.statusCode ?? 502;
-          if (status !== 200) {
-            const resHeaders = rewriteResponseHeaders(
-              upstreamRes.headers,
-              listenPort,
-              upstreamPort,
-              callerOrigin
-            );
-            clientRes.writeHead(status, resHeaders);
-            clientRes.end(rawBuf);
-            return;
-          }
-
-          const encoding = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
-          const plainBuf = encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf;
-          const plainText = plainBuf.toString('utf8');
-          const { code, patched } = patchMainJsForNotificationGuard(plainText);
-          const finalRaw = patched ? Buffer.from(code, 'utf8') : plainBuf;
-          const finalGzipped = patched ? await gzipAsync(finalRaw) : encoding === 'gzip' ? rawBuf : await gzipAsync(finalRaw);
-          const contentType =
-            typeof upstreamRes.headers['content-type'] === 'string'
-              ? upstreamRes.headers['content-type']
-              : 'text/javascript; charset=utf-8';
-          const upstreamEtag =
-            typeof upstreamRes.headers.etag === 'string' ? upstreamRes.headers.etag : undefined;
-          const finalEtag = patched
-            ? appendEtagSuffix(upstreamEtag, PATCHED_ETAG_SUFFIX)
-            : upstreamEtag;
-
-          if (patchedMainJsCache.size >= 2) {
-            const oldestKey = patchedMainJsCache.keys().next().value;
-            if (oldestKey !== undefined) patchedMainJsCache.delete(oldestKey);
-          }
-          patchedMainJsCache.set(cacheKey, {
-            raw: finalRaw,
-            gzipped: finalGzipped,
-            etag: finalEtag,
-            contentType,
-          });
-
-          const outHeaders = rewriteResponseHeaders(
-            upstreamRes.headers,
-            listenPort,
-            upstreamPort,
-            callerOrigin
-          );
-          delete outHeaders['transfer-encoding'];
-          delete outHeaders['content-encoding'];
-          delete outHeaders['content-length'];
-          delete outHeaders.etag;
-
-          const body = acceptsGzip ? finalGzipped : finalRaw;
-          if (acceptsGzip) outHeaders['content-encoding'] = 'gzip';
-          if (finalEtag) outHeaders.etag = finalEtag;
-          outHeaders['content-length'] = String(body.byteLength);
-
-          clientRes.writeHead(200, outHeaders);
-          clientRes.end(body);
-        } catch (err) {
-          onError?.(`Failed patching main.js: ${err instanceof Error ? err.message : String(err)}`);
-          if (!clientRes.headersSent) {
-            clientRes.writeHead(502, { 'Content-Type': 'application/json' });
-            clientRes.end(JSON.stringify({ code: 'unavailable', message: 'proxy error' }));
-          } else {
-            clientRes.destroy();
-          }
-        }
+    try {
+      const result = await fetchAndPatchMainJs(cacheKey, clientReq.headers);
+      if (clientRes.destroyed || clientRes.writableEnded) return;
+      if (result.kind === 'passthrough') {
+        const resHeaders = rewriteResponseHeaders(
+          result.headers,
+          listenPort,
+          upstreamPort,
+          callerOrigin
+        );
+        clientRes.writeHead(result.status, resHeaders);
+        clientRes.end(result.body);
+        return;
       }
-    );
-
-    upstreamReq.on('error', (err: NodeJS.ErrnoException) => {
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(err.code === 'ECONNREFUSED' ? 503 : 502, {
+      sendCachedMainJs(clientReq, clientRes, result.entry, callerOrigin);
+    } catch (err) {
+      const errCode = (err as NodeJS.ErrnoException)?.code;
+      onError?.(`Failed patching main.js: ${err instanceof Error ? err.message : String(err)}`);
+      if (!clientRes.headersSent && !clientRes.destroyed) {
+        clientRes.writeHead(errCode === 'ECONNREFUSED' ? 503 : 502, {
           'Content-Type': 'application/json',
         });
-        clientRes.end(JSON.stringify({ code: 'unavailable', message: err.message }));
+        clientRes.end(
+          JSON.stringify({
+            code: 'unavailable',
+            message: err instanceof Error ? err.message : 'proxy error',
+          })
+        );
+      } else if (!clientRes.destroyed) {
+        clientRes.destroy();
       }
-    });
-    upstreamReq.end();
+    }
   };
 
   const handleIdeRootHtml = (
@@ -706,6 +782,8 @@ export async function startLoopbackProxy(
       hubCsrfToken,
       { requestUrl: clientReq.url }
     );
+    delete forwardedHeaders['if-none-match'];
+    delete forwardedHeaders['if-modified-since'];
     forwardedHeaders['accept-encoding'] = 'identity';
 
     const upstreamReq = http.request(
@@ -716,49 +794,71 @@ export async function startLoopbackProxy(
         path: clientReq.url || '/',
         headers: forwardedHeaders,
         agent: false,
+        timeout: 15000,
       },
-      async (upstreamRes) => {
-        try {
-          const rawBuf = await collectStreamBuffer(upstreamRes);
-          const status = upstreamRes.statusCode ?? 502;
-          const outHeaders = rewriteResponseHeaders(
-            upstreamRes.headers,
-            listenPort,
-            upstreamPort,
-            callerOrigin
-          );
-          const contentType = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+      (upstreamRes) => {
+        void (async () => {
+          try {
+            const rawBuf = await collectStreamBuffer(upstreamRes);
+            if (clientRes.destroyed || clientRes.writableEnded) return;
+            const status = upstreamRes.statusCode ?? 502;
+            const outHeaders = rewriteResponseHeaders(
+              upstreamRes.headers,
+              listenPort,
+              upstreamPort,
+              callerOrigin
+            );
+            const contentType = String(upstreamRes.headers['content-type'] || '').toLowerCase();
 
-          if (status === 200 && contentType.includes('text/html')) {
-            const encoding = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
-            const html = (encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf).toString('utf8');
-            const injected = Buffer.from(injectNotificationGuardIntoHtml(html), 'utf8');
-            delete outHeaders['transfer-encoding'];
-            delete outHeaders['content-encoding'];
-            outHeaders['content-length'] = String(injected.byteLength);
-            clientRes.writeHead(200, outHeaders);
-            clientRes.end(injected);
-            return;
-          }
+            if (status === 200 && contentType.includes('text/html')) {
+              const encoding = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
+              const html = (encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf).toString('utf8');
+              const injected = Buffer.from(injectNotificationGuardIntoHtml(html), 'utf8');
+              delete outHeaders['transfer-encoding'];
+              delete outHeaders['content-encoding'];
+              delete outHeaders.etag;
+              delete outHeaders['last-modified'];
+              outHeaders['cache-control'] = 'no-store';
+              outHeaders['content-length'] = String(injected.byteLength);
+              clientRes.writeHead(200, outHeaders);
+              clientRes.end(injected);
+              return;
+            }
 
-          clientRes.writeHead(status, outHeaders);
-          clientRes.end(rawBuf);
-        } catch (err) {
-          onError?.(`Failed injecting notification guard: ${err instanceof Error ? err.message : String(err)}`);
-          if (!clientRes.headersSent) {
-            clientRes.writeHead(502, { 'Content-Type': 'application/json' });
-            clientRes.end(JSON.stringify({ code: 'unavailable', message: 'proxy error' }));
+            clientRes.writeHead(status, outHeaders);
+            clientRes.end(rawBuf);
+          } catch (err) {
+            onError?.(
+              `Failed injecting notification guard: ${err instanceof Error ? err.message : String(err)}`
+            );
+            if (!clientRes.headersSent && !clientRes.destroyed) {
+              clientRes.writeHead(502, { 'Content-Type': 'application/json' });
+              clientRes.end(JSON.stringify({ code: 'unavailable', message: 'proxy error' }));
+            } else if (!clientRes.destroyed) {
+              clientRes.destroy();
+            }
           }
-        }
+        })();
       }
     );
 
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy(new Error('Upstream timeout fetching IDE HTML'));
+    });
     upstreamReq.on('error', (err: NodeJS.ErrnoException) => {
-      if (!clientRes.headersSent) {
+      if (!clientRes.headersSent && !clientRes.destroyed) {
         clientRes.writeHead(err.code === 'ECONNREFUSED' ? 503 : 502, {
           'Content-Type': 'application/json',
         });
         clientRes.end(JSON.stringify({ code: 'unavailable', message: err.message }));
+      }
+    });
+    clientReq.on('aborted', () => {
+      upstreamReq.destroy();
+    });
+    clientRes.on('close', () => {
+      if (!clientRes.writableEnded) {
+        upstreamReq.destroy();
       }
     });
     upstreamReq.end();
@@ -780,9 +880,10 @@ export async function startLoopbackProxy(
     }
 
     // Internal loopback helper for workspace-scoped notification filtering
+    const reqUrl = clientReq.url || '';
     if (
       (clientReq.method || 'GET').toUpperCase() === 'GET' &&
-      (clientReq.url || '').startsWith('/__agy_hub__/should-notify')
+      (reqUrl === '/__agy_hub__/should-notify' || reqUrl.startsWith('/__agy_hub__/should-notify?'))
     ) {
       void handleShouldNotify(clientReq, clientRes);
       return;
@@ -818,6 +919,10 @@ export async function startLoopbackProxy(
         agent: false,
       },
       (upstreamRes) => {
+        upstreamRes.on('error', (err) => {
+          onError?.(`Upstream response stream error: ${err.message}`);
+          if (!clientRes.destroyed) clientRes.destroy();
+        });
         const resHeaders = rewriteResponseHeaders(
           upstreamRes.headers,
           listenPort,
@@ -830,7 +935,7 @@ export async function startLoopbackProxy(
     );
 
     upstreamReq.on('error', (err: NodeJS.ErrnoException) => {
-      if (!clientRes.headersSent) {
+      if (!clientRes.headersSent && !clientRes.destroyed) {
         const statusCode = err.code === 'ECONNREFUSED' ? 503 : 502;
         clientRes.writeHead(statusCode, { 'Content-Type': 'application/json' });
         clientRes.end(
@@ -839,11 +944,14 @@ export async function startLoopbackProxy(
             message: `AGY Hub upstream unavailable (${err.code ?? err.message})`,
           })
         );
-      } else {
+      } else if (!clientRes.destroyed) {
         clientRes.destroy();
       }
     });
 
+    clientReq.on('error', () => {
+      upstreamReq.destroy();
+    });
     clientReq.on('aborted', () => {
       upstreamReq.destroy();
     });
@@ -874,23 +982,38 @@ export async function startLoopbackProxy(
       return;
     }
 
+    const upgradeMethod = clientReq.method || 'GET';
+    const upgradeUrl = clientReq.url || '/';
+    if (/[\r\n]/.test(upgradeMethod) || /[\r\n]/.test(upgradeUrl)) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+
     const forwardedHeaders = buildUpstreamHeaders(
       clientReq.headers,
       listenPort,
       upstreamPort,
       hubCsrfToken,
-      { preserveUpgrade: true, requestUrl: clientReq.url }
+      { preserveUpgrade: true, requestUrl: upgradeUrl }
     );
 
     const upstreamSocket = net.connect({ host: '127.0.0.1', port: upstreamPort }, () => {
+      if (clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
       const reqLines: string[] = [
-        `${clientReq.method || 'GET'} ${clientReq.url || '/'} HTTP/${clientReq.httpVersion || '1.1'}`,
+        `${upgradeMethod} ${upgradeUrl} HTTP/${clientReq.httpVersion || '1.1'}`,
       ];
       for (const [k, v] of Object.entries(forwardedHeaders)) {
         if (v === undefined) continue;
+        if (/[\r\n]/.test(k)) continue;
         if (Array.isArray(v)) {
-          for (const item of v) reqLines.push(`${k}: ${item}`);
-        } else {
+          for (const item of v) {
+            if (!/[\r\n]/.test(String(item))) reqLines.push(`${k}: ${item}`);
+          }
+        } else if (!/[\r\n]/.test(String(v))) {
           reqLines.push(`${k}: ${v}`);
         }
       }

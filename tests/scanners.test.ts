@@ -43,6 +43,21 @@ describe('process-scanner', () => {
     expect(parsed[1].dirs).toEqual(['/tmp/repo-a', '/tmp/repo-b']);
   });
 
+  it('ignores non-agy executables mentioning /agy --hub and flags like --hub-port without --hub', () => {
+    const psSample = [
+      ' 1001 Wed Dec 23 12:04:47 2026 /usr/bin/grep /Users/demo/.gemini/bin/agy --hub',
+      ' 1002 Wed Dec 23 12:04:47 2026 /bin/zsh -c /Users/demo/.gemini/bin/agy --hub --hub-port=4400',
+      ' 1003 Wed Dec 23 12:04:47 2026 /Users/demo/.gemini/bin/agy status --hub-port=4400',
+      ' 1004 Wed Dec 23 12:04:47 2026 /Users/demo/.gemini/bin/agy mic-serve --hub',
+      ' 1005 Wed Dec 23 12:04:47 2026 agy --hub --hub-port=4402',
+    ].join('\n');
+
+    const parsed = parsePsOutput(psSample, null);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].pid).toBe(1005);
+    expect(parsed[0].port).toBe(4402);
+  });
+
   it('redacts sensitive flags when parsing command args', () => {
     const args = parseAgyHubCommandArgs(
       '/Users/demo/.gemini/bin/agy --hub --hub-port=4401 --app_data_dir=antigravity --add-dir=/tmp/my folder --csrf_token=secret'

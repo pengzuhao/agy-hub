@@ -8,6 +8,13 @@ const vscode = require('vscode');
 
 const NONCE_STATE_KEY = 'agyHubBridge.lastProcessedNonce';
 const MAX_TRIGGER_AGE_MS = 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 10 * 1000;
+
+function normalizeDir(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const resolved = path.resolve(raw.trim());
+  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+}
 
 function getHubHome() {
   return process.env.AGY_HUB_HOME
@@ -26,7 +33,7 @@ function getWindowsDir() {
 function collectWorkspaceDirs() {
   const folders = vscode.workspace.workspaceFolders || [];
   return folders
-    .map((f) => (f && f.uri && f.uri.scheme === 'file' ? f.uri.fsPath : null))
+    .map((f) => (f && f.uri && f.uri.scheme === 'file' ? normalizeDir(f.uri.fsPath) : null))
     .filter(Boolean);
 }
 
@@ -51,12 +58,20 @@ function activate(context) {
   const regPath = path.join(windowsDir, `${windowId}.json`);
   const triggerPath = getTriggerPath();
   let reloading = false;
+  let writingRegistration = false;
+  let windowsDirReady = false;
   let watcher = null;
   let pollTimer = null;
 
-  const writeRegistration = () => {
+  const writeRegistration = async () => {
+    if (reloading || writingRegistration) return;
+    writingRegistration = true;
+    const tmpPath = `${regPath}.tmp.${process.pid}.${Date.now()}`;
     try {
-      fs.mkdirSync(windowsDir, { recursive: true, mode: 0o700 });
+      if (!windowsDirReady) {
+        await fs.promises.mkdir(windowsDir, { recursive: true, mode: 0o700 });
+        windowsDirReady = true;
+      }
       const { hasServerUrl, port } = getCurrentServerUrlState();
       const payload = {
         windowId,
@@ -66,9 +81,15 @@ function activate(context) {
         serverPort: port,
         updatedAt: new Date().toISOString(),
       };
-      fs.writeFileSync(regPath, JSON.stringify(payload), { mode: 0o600 });
-    } catch {
-      // ignore transient fs errors
+      await fs.promises.writeFile(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      await fs.promises.rename(tmpPath, regPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        windowsDirReady = false;
+      }
+      await fs.promises.unlink(tmpPath).catch(() => {});
+    } finally {
+      writingRegistration = false;
     }
   };
 
@@ -84,7 +105,7 @@ function activate(context) {
     if (reloading) return;
     let raw;
     try {
-      raw = fs.readFileSync(triggerPath, 'utf8');
+      raw = await fs.promises.readFile(triggerPath, 'utf8');
     } catch {
       return;
     }
@@ -109,7 +130,7 @@ function activate(context) {
     // Optional targeted reload by workspace directory
     if (Array.isArray(data.targetDirs) && data.targetDirs.length > 0) {
       const myDirs = new Set(collectWorkspaceDirs());
-      const matched = data.targetDirs.some((d) => myDirs.has(d));
+      const matched = data.targetDirs.some((d) => myDirs.has(normalizeDir(d)));
       if (!matched) return;
     }
 
@@ -137,7 +158,7 @@ function activate(context) {
     // no existing trigger
   }
 
-  writeRegistration();
+  void writeRegistration();
 
   // Watch hub home directory for reload-trigger.json writes/renames
   try {
@@ -147,25 +168,37 @@ function activate(context) {
         void checkTrigger();
       }
     });
+    watcher.on('error', () => {
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {
+          // ignore
+        }
+        watcher = null;
+      }
+    });
   } catch {
     // fall back to lightweight polling
   }
 
-  // Heartbeat registration + fallback trigger check every 3s
+  // Heartbeat registration + fallback trigger check every 10s (3x under 30s TTL)
   pollTimer = setInterval(() => {
-    writeRegistration();
+    void writeRegistration();
     void checkTrigger();
-  }, 3000);
+  }, HEARTBEAT_INTERVAL_MS);
   if (typeof pollTimer.unref === 'function') pollTimer.unref();
 
   context.subscriptions.push(
     vscode.commands.registerCommand('agyHubBridge.reloadWindow', () =>
       vscode.commands.executeCommand('workbench.action.reloadWindow')
     ),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => writeRegistration()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void writeRegistration();
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('antigravity.serverUrl')) {
-        writeRegistration();
+        void writeRegistration();
       }
     }),
     {

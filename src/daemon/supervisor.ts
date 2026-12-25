@@ -25,6 +25,7 @@ import {
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const KEEP_LOG_BYTES = 1 * 1024 * 1024;
+const MAX_LINE_BUFFER_CHARS = 64 * 1024;
 
 async function rotateLogIfNeeded(homeDir: string): Promise<void> {
   const logPath = getLogPath(homeDir);
@@ -33,12 +34,14 @@ async function rotateLogIfNeeded(homeDir: string): Promise<void> {
     if (st.size <= MAX_LOG_BYTES) return;
     const fh = await fs.open(logPath, 'r');
     try {
-      const buf = Buffer.alloc(KEEP_LOG_BYTES);
-      await fh.read(buf, 0, KEEP_LOG_BYTES, st.size - KEEP_LOG_BYTES);
-      const text = buf.toString('utf8');
+      const readLen = Math.min(KEEP_LOG_BYTES, st.size);
+      const buf = Buffer.alloc(readLen);
+      const { bytesRead } = await fh.read(buf, 0, readLen, Math.max(0, st.size - readLen));
+      const text = buf.subarray(0, bytesRead).toString('utf8');
       const firstNewline = text.indexOf('\n');
       const trimmed = firstNewline >= 0 ? text.slice(firstNewline + 1) : text;
       await fs.writeFile(logPath, trimmed, { encoding: 'utf8', mode: 0o600 });
+      await fs.chmod(logPath, 0o600).catch(() => {});
     } finally {
       await fh.close();
     }
@@ -234,9 +237,16 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
 
   let bootstrapApplied = false;
   let shuttingDown = false;
+  let shutdownPromise: Promise<void> | null = null;
+  let signalHandled = false;
   let restartingForAdopt = false;
+  let pollInFlight = false;
+  let prevTakeoverIde = config.takeoverIde;
   let stdoutBuf = '';
   let stderrBuf = '';
+  let outputQueue: Promise<void> = Promise.resolve();
+  let initialPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const applyCleanIdeTakeoverOnce = async () => {
     if (bootstrapApplied) return;
@@ -304,55 +314,88 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     );
   };
 
+  const enqueueOutputLine = (source: 'stdout' | 'stderr', rawLine: string) => {
+    outputQueue = outputQueue
+      .then(() => handleOutputLine(source, rawLine))
+      .catch(() => {});
+  };
+
   child.stdout?.setEncoding('utf8');
   child.stdout?.on('data', (chunk: string) => {
     stdoutBuf += chunk;
+    if (stdoutBuf.length > MAX_LINE_BUFFER_CHARS && !stdoutBuf.includes('\n')) {
+      enqueueOutputLine('stdout', stdoutBuf.slice(0, MAX_LINE_BUFFER_CHARS));
+      stdoutBuf = '';
+      return;
+    }
     const lines = stdoutBuf.split(/\r?\n/);
     stdoutBuf = lines.pop() ?? '';
     for (const l of lines) {
-      void handleOutputLine('stdout', l);
+      enqueueOutputLine('stdout', l);
     }
   });
 
   child.stderr?.setEncoding('utf8');
   child.stderr?.on('data', (chunk: string) => {
     stderrBuf += chunk;
+    if (stderrBuf.length > MAX_LINE_BUFFER_CHARS && !stderrBuf.includes('\n')) {
+      enqueueOutputLine('stderr', stderrBuf.slice(0, MAX_LINE_BUFFER_CHARS));
+      stderrBuf = '';
+      return;
+    }
     const lines = stderrBuf.split(/\r?\n/);
     stderrBuf = lines.pop() ?? '';
     for (const l of lines) {
-      void handleOutputLine('stderr', l);
+      enqueueOutputLine('stderr', l);
     }
   });
 
-  const stopChildGracefully = async (reason: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await appendRedactedLog('INFO', `Stopping agy --hub and loopback proxy (${reason})`, homeDir);
-    await proxy.close().catch(() => {});
-    if (child.pid && child.exitCode === null) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          try {
-            if (child.exitCode === null) child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-          resolve();
-        }, 4000);
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+  const clearTimers = () => {
+    if (initialPollTimer) {
+      clearTimeout(initialPollTimer);
+      initialPollTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
     }
   };
 
+  const stopChildGracefully = (reason: string): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    clearTimers();
+    shutdownPromise = (async () => {
+      await appendRedactedLog('INFO', `Stopping agy --hub and loopback proxy (${reason})`, homeDir);
+      await proxy.close().catch(() => {});
+      if (child.pid && child.exitCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              if (child.exitCode === null) child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 4000);
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    })();
+    return shutdownPromise;
+  };
+
   const handleSignal = (sig: NodeJS.Signals) => {
+    if (signalHandled) return;
+    signalHandled = true;
     void (async () => {
       await stopChildGracefully(`received ${sig}`);
       state.healthy = false;
@@ -369,87 +412,117 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   process.on('SIGINT', () => handleSignal('SIGINT'));
 
   const pollOnce = async () => {
-    if (shuttingDown) return;
-    const healthy = await probeHealthz(config.port);
-    state.healthy = healthy;
-    state.lastHealthCheckAt = new Date().toISOString();
+    if (shuttingDown || pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const healthy = await probeHealthz(config.port);
+      state.healthy = healthy;
+      state.lastHealthCheckAt = new Date().toISOString();
 
-    if (healthy) {
-      if (!bootstrapApplied) {
-        await applyCleanIdeTakeoverOnce();
-      }
-      state.lastError = null;
-      state.activeRunningConversations = await queryRunningConversationsCount(
-        internalHubPort,
-        csrfToken
-      );
+      if (healthy) {
+        if (!bootstrapApplied) {
+          await applyCleanIdeTakeoverOnce();
+        }
+        state.lastError = null;
+        state.activeRunningConversations = await queryRunningConversationsCount(
+          internalHubPort,
+          csrfToken
+        );
 
-      // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace toggles
-      let liveConfig: AgyHubConfig = config;
-      try {
-        liveConfig = await loadConfig(homeDir);
-        liveIsolateByWorkspace = liveConfig.isolateByWorkspace;
-      } catch {
-        // keep startup config on transient error
-      }
-
-      if (!liveConfig.takeoverIde) {
-        await clearIdeServerUrl(liveConfig.ideSettingsPath).catch(() => {});
-      }
-
-      if (liveConfig.autoAdoptOnIdle && !restartingForAdopt) {
+        // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace toggles
+        let liveConfig: AgyHubConfig = config;
         try {
-          const procs = await scanAgyHubProcesses(state.hubPid, state.runningBinaryInode);
-          const discovered = await discoverIdeWorkspaces({
-            processes: procs,
-            managedDirs: liveConfig.dirs,
-            ignoredDirs: liveConfig.ignoredDirs,
-          });
-          // Auto-adopt only active/opened workspaces (not stale 14-day history)
-          const activeNew = discovered
-            .filter((d) => d.source === 'ide-storage' || d.source === 'running-process')
-            .map((d) => d.path);
+          liveConfig = await loadConfig(homeDir);
+          liveIsolateByWorkspace = liveConfig.isolateByWorkspace;
+        } catch {
+          // keep startup config on transient error
+        }
 
-          state.pendingAutoAdoptDirs = activeNew;
+        // Only clear IDE serverUrl when takeoverIde transitions from true -> false,
+        // avoiding redundant 15s disk reads and preserving manual custom URLs when takeover is off.
+        if (prevTakeoverIde && !liveConfig.takeoverIde) {
+          await clearIdeServerUrl(liveConfig.ideSettingsPath).catch(() => {});
+        }
+        prevTakeoverIde = liveConfig.takeoverIde;
 
-          if (activeNew.length > 0 && state.activeRunningConversations === 0) {
-            restartingForAdopt = true;
-            const merged = dedupeDirs([...liveConfig.dirs, ...activeNew]);
-            await saveConfig({ ...liveConfig, dirs: merged }, homeDir);
+        if (liveConfig.autoAdoptOnIdle && !restartingForAdopt) {
+          try {
+            const procs = await scanAgyHubProcesses(state.hubPid, state.runningBinaryInode);
+            const discovered = await discoverIdeWorkspaces({
+              processes: procs,
+              managedDirs: liveConfig.dirs,
+              ignoredDirs: liveConfig.ignoredDirs,
+            });
+            // Auto-adopt only active/opened workspaces (not stale 14-day history)
+            const activeNew = discovered
+              .filter((d) => d.source === 'ide-storage' || d.source === 'running-process')
+              .map((d) => d.path);
+
+            state.pendingAutoAdoptDirs = activeNew;
+
+            if (activeNew.length > 0 && state.activeRunningConversations === 0) {
+              restartingForAdopt = true;
+              const merged = dedupeDirs([...liveConfig.dirs, ...activeNew]);
+              await saveConfig({ ...liveConfig, dirs: merged }, homeDir);
+              await appendRedactedLog(
+                'INFO',
+                `Auto-adopted ${activeNew.length} new workspace(s) while idle (${activeNew.join(', ')}); restarting daemon via launchd`,
+                homeDir
+              );
+              await stopChildGracefully('auto-adopt restart');
+              // Exit 0 -> launchd KeepAlive=true restarts supervisor with updated dirs
+              process.exit(0);
+            }
+          } catch (err: unknown) {
             await appendRedactedLog(
-              'INFO',
-              `Auto-adopted ${activeNew.length} new workspace(s) while idle (${activeNew.join(', ')}); restarting daemon via launchd`,
+              'WARN',
+              `Workspace auto-discovery tick error: ${err instanceof Error ? err.message : String(err)}`,
               homeDir
             );
-            await stopChildGracefully('auto-adopt restart');
-            // Exit 0 -> launchd KeepAlive=true restarts supervisor with updated dirs
-            process.exit(0);
           }
-        } catch (err: unknown) {
-          await appendRedactedLog(
-            'WARN',
-            `Workspace auto-discovery tick error: ${err instanceof Error ? err.message : String(err)}`,
-            homeDir
-          );
+        } else {
+          state.pendingAutoAdoptDirs = [];
         }
-      } else {
-        state.pendingAutoAdoptDirs = [];
       }
-    }
 
-    state.updatedAt = new Date().toISOString();
-    await saveRuntimeState(state, homeDir);
-    await rotateLogIfNeeded(homeDir);
+      if (!shuttingDown) {
+        state.updatedAt = new Date().toISOString();
+        await saveRuntimeState(state, homeDir);
+        await rotateLogIfNeeded(homeDir);
+      }
+    } finally {
+      pollInFlight = false;
+    }
   };
 
   // Run initial health check quickly after startup
-  setTimeout(() => void pollOnce(), 1800);
-  const pollTimer = setInterval(() => void pollOnce(), config.pollIntervalSec * 1000);
+  initialPollTimer = setTimeout(() => void pollOnce(), 1800);
+  initialPollTimer.unref();
+  pollTimer = setInterval(() => void pollOnce(), config.pollIntervalSec * 1000);
   pollTimer.unref();
 
-  child.once('exit', (code, signal) => {
-    clearInterval(pollTimer);
+  child.once('error', (err) => {
+    clearTimers();
     if (shuttingDown) return;
+    shuttingDown = true;
+    void (async () => {
+      await proxy.close().catch(() => {});
+      const msg = `Failed to spawn agy --hub: ${err.message}`;
+      await appendRedactedLog('ERROR', msg, homeDir);
+      state.healthy = false;
+      state.hubPid = null;
+      state.internalHubPort = null;
+      state.lastError = msg;
+      state.updatedAt = new Date().toISOString();
+      await saveRuntimeState(state, homeDir);
+      process.exit(1);
+    })();
+  });
+
+  child.once('exit', (code, signal) => {
+    clearTimers();
+    if (shuttingDown) return;
+    shuttingDown = true;
     void (async () => {
       await proxy.close().catch(() => {});
       const msg = `agy --hub exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;

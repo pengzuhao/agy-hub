@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import fsSync, { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +29,11 @@ export function getIdeExtensionsDir(): string {
 
 export function resolveVsixPath(): string {
   const thisDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(thisDir, '..', 'ide-bridge', 'agy-hub-bridge.vsix');
+  const primary = path.resolve(thisDir, '..', 'ide-bridge', 'agy-hub-bridge.vsix');
+  if (fsSync.existsSync(primary)) return primary;
+  const distFallback = path.resolve(thisDir, '..', '..', 'dist', 'ide-bridge', 'agy-hub-bridge.vsix');
+  if (fsSync.existsSync(distFallback)) return distFallback;
+  return primary;
 }
 
 export function getReloadTriggerPath(homeDir = getHomeDir()): string {
@@ -109,7 +113,15 @@ export async function readLiveIdeBridgeWindows(homeDir = getHomeDir()): Promise<
       }
       live.push(item);
     } catch {
-      await fs.unlink(full).catch(() => {});
+      // Only remove unparseable files if they are not freshly being written
+      try {
+        const st = await fs.stat(full);
+        if (now - st.mtimeMs > 5000) {
+          await fs.unlink(full).catch(() => {});
+        }
+      } catch {
+        // already gone
+      }
     }
   }
 

@@ -70,4 +70,28 @@ describe('ide-bridge trigger & live window tracking', () => {
     expect(written.nonce).toBe(trig.nonce);
     expect(written.reason).toBe('test-reload');
   });
+
+  it('does not delete freshly written partial JSON files while pruning old corrupt files', async () => {
+    const home = await makeTempDir();
+    const winDir = getIdeWindowsDir(home);
+    await fs.mkdir(winDir, { recursive: true });
+
+    const freshPartial = path.join(winDir, 'fresh-partial.json');
+    const oldCorrupt = path.join(winDir, 'old-corrupt.json');
+    const tmpFile = path.join(winDir, 'live.json.tmp.123');
+    await fs.writeFile(freshPartial, '{"windowId":', 'utf8');
+    await fs.writeFile(oldCorrupt, '{corrupt', 'utf8');
+    await fs.writeFile(tmpFile, '{"windowId":"tmp"}', 'utf8');
+
+    const pastDate = new Date(Date.now() - 15_000);
+    await fs.utimes(oldCorrupt, pastDate, pastDate);
+
+    const live = await readLiveIdeBridgeWindows(home);
+    expect(live).toHaveLength(0);
+
+    // Fresh partial file & .tmp file are preserved; old corrupt file is pruned
+    await expect(fs.access(freshPartial)).resolves.toBeUndefined();
+    await expect(fs.access(tmpFile)).resolves.toBeUndefined();
+    await expect(fs.access(oldCorrupt)).rejects.toThrow();
+  });
 });

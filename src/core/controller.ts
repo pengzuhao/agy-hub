@@ -55,15 +55,21 @@ async function probeHealthz(port: number): Promise<boolean> {
 async function waitForHubReady(
   port: number,
   homeDir: string,
-  timeoutMs = 9000
+  timeoutMs = 9000,
+  previousHubPid: number | null = null
 ): Promise<{ ok: boolean; error: string | null }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await probeHealthz(port)) {
+    const rt = await loadRuntimeState(homeDir);
+    const replacedPrevious =
+      previousHubPid === null ||
+      (rt?.hubPid !== null && rt?.hubPid !== undefined && rt.hubPid !== previousHubPid) ||
+      !isProcessAlive(previousHubPid);
+
+    if (replacedPrevious && (await probeHealthz(port))) {
       return { ok: true, error: null };
     }
-    const rt = await loadRuntimeState(homeDir);
-    if (rt?.lastError && !isProcessAlive(rt.hubPid)) {
+    if (replacedPrevious && rt?.lastError && !isProcessAlive(rt.hubPid)) {
       // Wait one brief cycle in case launchd is retrying, then report if still failing
       await new Promise((r) => setTimeout(r, 400));
       if (await probeHealthz(port)) return { ok: true, error: null };
@@ -242,11 +248,16 @@ export class AgyHubController {
   }
 
   async restartHub(): Promise<ActionResult> {
-    const config = await loadConfig(this.homeDir);
+    const [config, prevRuntime] = await Promise.all([
+      loadConfig(this.homeDir),
+      loadRuntimeState(this.homeDir),
+    ]);
+    const previousHubPid =
+      prevRuntime?.hubPid && isProcessAlive(prevRuntime.hubPid) ? prevRuntime.hubPid : null;
     await appendRedactedLog('INFO', 'User requested restartHub via controller', this.homeDir);
     await restartLaunchAgent(this.homeDir);
 
-    const ready = await waitForHubReady(config.port, this.homeDir);
+    const ready = await waitForHubReady(config.port, this.homeDir, 9000, previousHubPid);
     if (ready.ok && config.takeoverIde) {
       await triggerIdeWindowsReload({ reason: 'restart-hub', homeDir: this.homeDir }).catch(() => {});
       await new Promise((r) => setTimeout(r, 800));
@@ -384,7 +395,15 @@ export class AgyHubController {
 
     // If user turned off IDE takeover, clear serverUrl immediately
     if (prev.takeoverIde && !next.takeoverIde) {
-      await clearIdeServerUrl(next.ideSettingsPath);
+      try {
+        await clearIdeServerUrl(next.ideSettingsPath);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          message: `配置已保存，但清理 IDE settings.json 失败：${err instanceof Error ? err.message : String(err)}`,
+          status: await this.getStatus(),
+        };
+      }
     }
 
     if (patch.isolateByWorkspace !== undefined) {
@@ -488,6 +507,9 @@ export class AgyHubController {
   }
 
   async removeDir(rawPath: string, restartIfRunning = false): Promise<ActionResult> {
+    if (!rawPath || !rawPath.trim()) {
+      return { ok: false, message: '目录路径不能为空。' };
+    }
     const norm = normalizeDirPath(rawPath);
     const config = await loadConfig(this.homeDir);
     const nextDirs = config.dirs.filter((d) => normalizeDirPath(d) !== norm);
@@ -517,6 +539,7 @@ export class AgyHubController {
 
     const valid: string[] = [];
     for (const p of paths) {
+      if (typeof p !== 'string' || !p.trim()) continue;
       const norm = normalizeDirPath(p);
       if (await isDirectory(norm)) {
         valid.push(norm);
@@ -550,6 +573,9 @@ export class AgyHubController {
   }
 
   async ignoreDiscoveredDir(rawPath: string): Promise<ActionResult> {
+    if (!rawPath || !rawPath.trim()) {
+      return { ok: false, message: '目录路径不能为空。' };
+    }
     const norm = normalizeDirPath(rawPath);
     const config = await loadConfig(this.homeDir);
     const nextIgnored = dedupeDirs([...config.ignoredDirs, norm]);
@@ -639,7 +665,8 @@ export class AgyHubController {
 
   async readLogs(tailLines = 200): Promise<LogReadResult> {
     const logPath = getLogPath(this.homeDir);
-    const limit = Math.max(10, Math.min(1000, Math.round(tailLines)));
+    const safeTail = Number.isFinite(tailLines) ? tailLines : 200;
+    const limit = Math.max(10, Math.min(1000, Math.round(safeTail)));
     try {
       const raw = await fs.readFile(logPath, 'utf8');
       const allLines = raw.split(/\r?\n/).filter((l) => l.length > 0);
