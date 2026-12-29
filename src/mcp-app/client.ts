@@ -4,12 +4,16 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import type {
-  ActionResult,
+  DiscoveredWorkspace,
   HubStatusSnapshot,
   LogReadResult,
+  ManagedDirItem,
 } from '../types.js';
 
 type TabName = 'overview' | 'dirs' | 'logs';
+type AlertSeverity = 'err' | 'warn' | 'info';
+type AlertScope = 'all' | 'overview' | 'dirs';
+type DirFilter = 'all' | 'missing' | 'pending';
 
 interface ToolStructuredResponse {
   ok?: boolean;
@@ -19,6 +23,20 @@ interface ToolStructuredResponse {
   logs?: LogReadResult;
 }
 
+interface AlertItem {
+  id: string;
+  severity: AlertSeverity;
+  scope: AlertScope;
+  title: string;
+  detail: string;
+  command?: string;
+  action?: {
+    label: string;
+    dataAction: string;
+    primary?: boolean;
+  };
+}
+
 const app = new App({ name: 'AGY Hub', version: '0.1.0' }, {});
 
 let currentStatus: HubStatusSnapshot | null = null;
@@ -26,8 +44,13 @@ let currentLogs: LogReadResult | null = null;
 let activeTab: TabName = 'overview';
 let busy = false;
 let logsFetching = false;
+let bannersExpanded = false;
 let toastTimer: number | null = null;
 let logPollTimer: number | null = null;
+const expandedProcessPids = new Set<number>();
+let dirSearchQuery = '';
+let dirFilter: DirFilter = 'all';
+let dirGroupByParent = true;
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -63,9 +86,28 @@ function formatSourceLabel(src: string): string {
   return '近期工作区';
 }
 
+function splitPath(fullPath: string): { name: string; parent: string } {
+  const trimmed = fullPath.length > 1 ? fullPath.replace(/\/+$/, '') : fullPath;
+  const idx = trimmed.lastIndexOf('/');
+  if (idx < 0) return { name: trimmed, parent: '' };
+  if (idx === 0) return { name: trimmed.slice(1) || '/', parent: '/' };
+  return {
+    name: trimmed.slice(idx + 1),
+    parent: trimmed.slice(0, idx),
+  };
+}
+
+function shortenParent(parent: string, maxLen = 38): string {
+  if (!parent || parent.length <= maxLen) return parent;
+  const parts = parent.split('/').filter(Boolean);
+  if (parts.length <= 2) return `…${parent.slice(-maxLen + 1)}`;
+  const tail = parts.slice(-2).join('/');
+  return `…/${tail}`;
+}
+
 function showToast(message: string, kind: 'ok' | 'err' | 'info' = 'info') {
   const bar = el<HTMLDivElement>('toast-bar');
-  bar.textContent = message;
+  el<HTMLSpanElement>('toast-text').textContent = message;
   bar.className = `toast ${kind === 'ok' ? 'toast-ok' : kind === 'err' ? 'toast-err' : ''}`;
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
@@ -73,11 +115,89 @@ function showToast(message: string, kind: 'ok' | 'err' | 'info' = 'info') {
   }, 5500);
 }
 
+function hideToast() {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  el<HTMLDivElement>('toast-bar').classList.add('hidden');
+}
+
+function showInitError(message: string) {
+  el<HTMLDivElement>('init-error-detail').textContent = message;
+  el<HTMLDivElement>('init-error-state').classList.remove('hidden');
+  el<HTMLSpanElement>('status-badge').textContent = '连接失败';
+  el<HTMLSpanElement>('status-badge').className = 'badge badge-err';
+  el<HTMLDivElement>('status-meta').textContent = '无法读取本地守护状态';
+  el<HTMLTableSectionElement>('process-tbody').innerHTML =
+    '<tr class="empty-row"><td colspan="6" class="empty-cell">初始化失败，请点击上方「重试连接」。</td></tr>';
+}
+
+function hideInitError() {
+  el<HTMLDivElement>('init-error-state').classList.add('hidden');
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to textarea fallback
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function syncControlDisabledStates(s: HubStatusSnapshot | null) {
+  const stopBtn = el<HTMLButtonElement>('btn-stop');
+  const reloadBtn = el<HTMLButtonElement>('btn-reload-ide');
+  const rollbackBtn = el<HTMLButtonElement>('btn-rollback');
+
+  if (!s) {
+    stopBtn.disabled = true;
+    stopBtn.title = '等待连接状态';
+    reloadBtn.disabled = busy;
+    rollbackBtn.disabled = busy;
+    return;
+  }
+
+  const canStop = s.state !== 'stopped' || s.launchd.loaded;
+  stopBtn.disabled = busy || !canStop;
+  stopBtn.title = canStop
+    ? '停止共享 Hub 守护进程并恢复 IDE 默认模式'
+    : '共享 Hub 当前未运行';
+
+  const canReload = s.ideBridge.installed;
+  reloadBtn.disabled = busy || !canReload;
+  reloadBtn.title = canReload
+    ? '通过 IDE Bridge 原地重载所有已打开的 Antigravity IDE 窗口（无需退出 IDE）'
+    : '尚未安装 IDE Bridge 伴侣扩展，请先安装以启用免退出重载';
+
+  const canRollback = s.ide.takeoverActive || s.config.takeoverIde;
+  rollbackBtn.disabled = busy || !canRollback;
+  rollbackBtn.title = canRollback
+    ? '清除 IDE settings.json 中的 serverUrl，恢复原生模式'
+    : '当前已是 IDE 默认模式（未接管 settings.json），无需回滚';
+}
+
 function setBusy(nextBusy: boolean) {
   busy = nextBusy;
   document
     .querySelectorAll<HTMLButtonElement>(
-      'button[data-lockable], button[data-action], #form-add-dir button, #btn-primary-daemon, #btn-reload-ide, #btn-stop, #btn-rollback, #btn-refresh, #btn-save-port, #btn-cleanup-all, #btn-adopt-all, #btn-clear-logs'
+      'button[data-lockable], button[data-action], #form-add-dir button, #btn-primary-daemon, #btn-reload-ide, #btn-stop, #btn-rollback, #btn-refresh, #btn-save-port, #btn-save-poll, #btn-cleanup-all, #btn-adopt-all, #btn-clear-logs, #btn-retry-init'
     )
     .forEach((b) => {
       b.disabled = nextBusy;
@@ -89,9 +209,8 @@ function setBusy(nextBusy: boolean) {
     .forEach((inp) => {
       inp.disabled = nextBusy;
     });
-  if (!nextBusy && currentStatus) {
-    el<HTMLButtonElement>('btn-stop').disabled =
-      currentStatus.state === 'stopped' && !currentStatus.launchd.loaded;
+  if (!nextBusy) {
+    syncControlDisabledStates(currentStatus);
   }
 }
 
@@ -122,6 +241,10 @@ function switchTab(tab: TabName) {
   el('panel-dirs').classList.toggle('hidden', tab !== 'dirs');
   el('panel-logs').classList.toggle('hidden', tab !== 'logs');
 
+  if (currentStatus) {
+    renderBanners(currentStatus);
+  }
+
   if (tab === 'logs') {
     void refreshLogs();
     startLogPolling();
@@ -130,89 +253,87 @@ function switchTab(tab: TabName) {
   }
 }
 
-function renderBanners(s: HubStatusSnapshot) {
-  const container = el<HTMLDivElement>('banners');
-  const html: string[] = [];
+function collectAlerts(s: HubStatusSnapshot): AlertItem[] {
+  const alerts: AlertItem[] = [];
 
   if (s.ide.parseError) {
-    html.push(`
-      <div class="banner banner-err">
-        <div class="banner-text">
-          <strong>IDE settings.json 解析失败（已拒绝覆盖以保护配置）</strong>
-          <span class="mono">${escapeHtml(s.ide.parseError)}</span>
-        </div>
-      </div>
-    `);
+    const sp = s.ide.settingsPath;
+    alerts.push({
+      id: 'ide-parse-error',
+      severity: 'err',
+      scope: 'all',
+      title: 'IDE settings.json 解析失败（已拒绝覆盖）',
+      detail: s.ide.parseError,
+      command: `cp "${sp}.agy-hub.bak" "${sp}"`,
+    });
   }
 
   if (s.runtime?.lastError && s.state !== 'running') {
-    html.push(`
-      <div class="banner banner-err">
-        <div class="banner-text">
-          <strong>守护进程异常</strong>
-          <span class="mono">${escapeHtml(s.runtime.lastError)}</span>
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-sm" data-action="view-logs" type="button">查看日志</button>
-        </div>
-      </div>
-    `);
+    const portInUse = /already in use|EADDRINUSE/i.test(s.runtime.lastError);
+    alerts.push({
+      id: 'daemon-error',
+      severity: 'err',
+      scope: 'all',
+      title: portInUse ? `端口 ${s.config.port} 已被占用` : '守护进程异常',
+      detail: s.runtime.lastError,
+      command: portInUse ? `lsof -nP -iTCP:${s.config.port} -sTCP:LISTEN` : undefined,
+      action: { label: '查看日志', dataAction: 'view-logs' },
+    });
   }
 
-  if (!s.ideBridge.installed) {
-    html.push(`
-      <div class="banner banner-info">
-        <div class="banner-text">
-          <strong>未安装 IDE Bridge 伴侣扩展（一键免退出重载窗口）</strong>
-          <span>安装后，Hub 启动/重启/切换目录时可直接原地重载全部 IDE 窗口，无需退出 IDE。</span>
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-sm btn-primary" data-action="install-bridge" type="button">一键安装 IDE Bridge</button>
-        </div>
-      </div>
-    `);
+  if (s.notificationGuardPatched === false) {
+    alerts.push({
+      id: 'guard-unmatched',
+      severity: 'warn',
+      scope: 'overview',
+      title: '通知隔离补丁未命中当前 agy main.js',
+      detail: '跨窗口桌面通知隔离可能暂时失效，建议检查日志或升级 AGY Hub。',
+      action: { label: '查看日志', dataAction: 'view-logs' },
+    });
   }
 
   if (s.config.isolateByWorkspace && !s.sidebarIsolation.isolated) {
-    html.push(`
-      <div class="banner banner-warn">
-        <div class="banner-text">
-          <strong>侧边栏未处于「窗口会话隔离」状态</strong>
-          <span>当前分组=${escapeHtml(s.sidebarIsolation.groupBy ?? 'none')}，Current workspace=${s.sidebarIsolation.currentWorkspaceFilter ? '已开启' : '未开启'}。点击一键对齐并原地重载所有窗口。</span>
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-sm btn-primary" data-action="apply-isolation" type="button">一键对齐窗口隔离</button>
-        </div>
-      </div>
-    `);
+    alerts.push({
+      id: 'isolation-drift',
+      severity: 'warn',
+      scope: 'overview',
+      title: '侧边栏未处于窗口会话隔离状态',
+      detail: `当前分组=${s.sidebarIsolation.groupBy ?? 'none'}，Current workspace=${s.sidebarIsolation.currentWorkspaceFilter ? '已开启' : '未开启'}。`,
+      action: { label: '一键对齐', dataAction: 'apply-isolation', primary: true },
+    });
   }
 
   if (s.binaryUpgradeAvailable) {
-    html.push(`
-      <div class="banner banner-warn">
-        <div class="banner-text">
-          <strong>检测到新版 agy 二进制（${escapeHtml(s.currentBinaryVersion ?? 'new')}）</strong>
-          <span>当前运行中的共享 Hub 仍是旧版本，点击即可平滑重启升级。</span>
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-sm btn-primary" data-action="restart-hub" type="button">立即重启升级</button>
-        </div>
-      </div>
-    `);
+    alerts.push({
+      id: 'bin-upgrade',
+      severity: 'warn',
+      scope: 'overview',
+      title: `检测到新版 agy (${s.currentBinaryVersion ?? 'new'})`,
+      detail: '当前运行中的共享 Hub 仍是旧版本，点击即可平滑重启升级。',
+      action: { label: '重启升级', dataAction: 'restart-hub', primary: true },
+    });
   }
 
   if (s.configNeedsRestart) {
-    html.push(`
-      <div class="banner banner-warn">
-        <div class="banner-text">
-          <strong>配置已变更，尚未应用到运行中的共享 Hub</strong>
-          <span>端口或托管目录与当前运行进程不一致。</span>
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-sm btn-primary" data-action="restart-hub" type="button">立即重启生效</button>
-        </div>
-      </div>
-    `);
+    alerts.push({
+      id: 'config-restart',
+      severity: 'warn',
+      scope: 'all',
+      title: '配置已变更，需重启共享 Hub 生效',
+      detail: '端口或托管目录与当前运行进程不一致。',
+      action: { label: '立即重启', dataAction: 'restart-hub', primary: true },
+    });
+  }
+
+  if (!s.ideBridge.installed) {
+    alerts.push({
+      id: 'no-bridge',
+      severity: 'info',
+      scope: 'overview',
+      title: '未安装 IDE Bridge 伴侣扩展',
+      detail: '安装后可在 Hub 启动/重启/切换目录时原地重载全部 IDE 窗口，无需退出 IDE。',
+      action: { label: '安装 Bridge', dataAction: 'install-bridge', primary: true },
+    });
   }
 
   const activeNewDirs = s.discoveredDirs.filter(
@@ -221,32 +342,318 @@ function renderBanners(s: HubStatusSnapshot) {
   if (activeNewDirs.length > 0) {
     const preview = activeNewDirs
       .slice(0, 3)
-      .map((d) => d.path)
-      .join(' , ');
-    const more = activeNewDirs.length > 3 ? ` 等 ${activeNewDirs.length} 个目录` : '';
+      .map((d) => splitPath(d.path).name)
+      .join('、');
+    const more = activeNewDirs.length > 3 ? ` 等 ${activeNewDirs.length} 个` : '';
     const runningNote =
       s.config.autoAdoptOnIdle && (s.runtime?.activeRunningConversations ?? 0) > 0
         ? `（当前有 ${s.runtime?.activeRunningConversations} 个运行中对话，已暂停自动重启）`
         : '';
-    html.push(`
-      <div class="banner banner-info">
-        <div class="banner-text">
-          <strong>检测到 ${activeNewDirs.length} 个新打开的 IDE 目录未加入共享 Hub ${escapeHtml(runningNote)}</strong>
-          <span class="mono">${escapeHtml(preview + more)}</span>
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-sm btn-primary" data-action="adopt-active-new" type="button">一键纳入并重启</button>
-          <button class="btn btn-sm" data-action="goto-dirs" type="button">查看全部</button>
-        </div>
-      </div>
-    `);
+    alerts.push({
+      id: 'active-new-dirs',
+      severity: 'info',
+      scope: 'dirs',
+      title: `发现 ${activeNewDirs.length} 个新 IDE 目录未纳入`,
+      detail: `${preview}${more}${runningNote}`,
+      action:
+        activeTab === 'dirs'
+          ? { label: '全部纳入', dataAction: 'adopt-active-new', primary: true }
+          : { label: '查看目录', dataAction: 'goto-dirs', primary: true },
+    });
   }
 
-  container.innerHTML = html.join('');
+  return alerts;
+}
+
+function renderBanners(s: HubStatusSnapshot) {
+  const container = el<HTMLDivElement>('banners');
+  const allAlerts = collectAlerts(s);
+  const visible = allAlerts.filter((a) => {
+    if (activeTab === 'overview') return true;
+    if (activeTab === 'dirs') return a.scope === 'all' || a.scope === 'dirs';
+    return a.severity === 'err';
+  });
+
+  if (visible.length === 0) {
+    bannersExpanded = false;
+    container.innerHTML = '';
+    return;
+  }
+
+  const top = visible[0];
+  const restCount = visible.length - 1;
+  const hasExpandableDetails = restCount > 0 || Boolean(top.command);
+
+  const actionBtnHtml = top.action
+    ? `<button class="btn btn-xs${top.action.primary ? ' btn-primary' : ''}" data-action="${top.action.dataAction}" type="button">${escapeHtml(top.action.label)}</button>`
+    : '';
+
+  const toggleLabel =
+    restCount > 0
+      ? bannersExpanded
+        ? '收起 ▴'
+        : `另有 ${restCount} 项 ▾`
+      : bannersExpanded
+        ? '收起 ▴'
+        : '诊断 ▾';
+
+  const toggleHtml = hasExpandableDetails
+    ? `<button class="btn btn-xs" data-action="toggle-banners" type="button" aria-expanded="${bannersExpanded}">${toggleLabel}</button>`
+    : '';
+
+  const drawerHtml = bannersExpanded
+    ? `<div class="banner-drawer">${visible
+        .map((a) => {
+          const cmdHtml = a.command
+            ? `<div class="copy-cmd-row"><code class="copy-cmd" title="${escapeHtml(a.command)}">${escapeHtml(a.command)}</code><button class="btn btn-xs" data-action="copy-cmd" data-cmd="${escapeHtml(a.command)}" type="button">复制</button></div>`
+            : '';
+          const actHtml = a.action
+            ? `<button class="btn btn-xs${a.action.primary ? ' btn-primary' : ''}" data-action="${a.action.dataAction}" type="button">${escapeHtml(a.action.label)}</button>`
+            : '';
+          return `
+            <div class="banner-item sev-${a.severity}">
+              <div class="banner-item-body">
+                <strong>${escapeHtml(a.title)}</strong>
+                <span class="banner-item-desc">${escapeHtml(a.detail)}</span>
+                ${cmdHtml}
+              </div>
+              ${actHtml ? `<div class="banner-item-actions">${actHtml}</div>` : ''}
+            </div>
+          `;
+        })
+        .join('')}</div>`
+    : '';
+
+  container.innerHTML = `
+    <div class="banner-summary sev-${top.severity}">
+      <div class="banner-summary-main">
+        <span class="banner-summary-title" title="${escapeHtml(top.title)} — ${escapeHtml(top.detail)}">${escapeHtml(top.title)}</span>
+      </div>
+      <div class="banner-summary-actions">
+        ${actionBtnHtml}
+        ${toggleHtml}
+      </div>
+    </div>
+    ${drawerHtml}
+  `;
+}
+
+function renderProcesses(s: HubStatusSnapshot) {
+  const cleanupBtn = el<HTMLButtonElement>('btn-cleanup-all');
+  cleanupBtn.classList.toggle('hidden', s.strayProcessCount === 0);
+
+  const procBody = el<HTMLTableSectionElement>('process-tbody');
+  if (s.processes.length === 0) {
+    procBody.innerHTML = `<tr class="empty-row"><td colspan="6" class="empty-cell">当前未检测到运行中的 agy --hub 进程</td></tr>`;
+    return;
+  }
+
+  const rows: string[] = [];
+  for (const p of s.processes) {
+    const roleBadge = p.isManagedHub
+      ? '<span class="badge badge-ok">共享主 Hub</span>'
+      : '<span class="badge badge-warn">游离进程</span>';
+    const staleBadge = p.isStaleBinary
+      ? ' <span class="badge badge-err">旧版</span>'
+      : '';
+
+    const portDisplay =
+      p.isManagedHub && s.runtime?.internalHubPort && s.runtime.port !== p.port
+        ? `${s.runtime.port}→${p.port ?? '-'}`
+        : String(p.port ?? '-');
+
+    const isExpanded = expandedProcessPids.has(p.pid);
+    const dirsCellHtml =
+      p.dirs.length > 0
+        ? `<button class="dir-capsule" data-action="toggle-proc-dirs" data-pid="${p.pid}" type="button" aria-expanded="${isExpanded}">${p.dirs.length} 个目录 ${isExpanded ? '▾' : '▸'}</button>`
+        : '<span class="muted">无目录</span>';
+
+    const actionHtml = p.isManagedHub
+      ? '<span class="muted">launchd 守护</span>'
+      : `<button class="btn btn-sm btn-danger-ghost" data-action="kill-pid" data-pid="${p.pid}" type="button">终止</button>`;
+
+    const mobileMetaHtml = `<span class="mono">PID ${p.pid} · :${escapeHtml(portDisplay)} · ${escapeHtml(p.startedAt)}</span>${dirsCellHtml}`;
+
+    rows.push(`
+      <tr class="proc-row">
+        <td class="cell-role">${roleBadge}${staleBadge}</td>
+        <td class="cell-pid mono">${p.pid}</td>
+        <td class="cell-port mono">${escapeHtml(portDisplay)}</td>
+        <td class="cell-started mono">${escapeHtml(p.startedAt)}</td>
+        <td class="cell-dirs">${dirsCellHtml}</td>
+        <td class="cell-action col-action">${actionHtml}</td>
+        <td class="cell-mobile-meta">${mobileMetaHtml}</td>
+      </tr>
+    `);
+
+    if (isExpanded && p.dirs.length > 0) {
+      const pills = p.dirs
+        .map((d) => {
+          const { name } = splitPath(d);
+          return `<span class="dir-tag mono" title="${escapeHtml(d)}">${escapeHtml(name)}</span>`;
+        })
+        .join('');
+      rows.push(`
+        <tr class="proc-expand-row">
+          <td colspan="6">
+            <div class="proc-dirs-expanded">
+              <div class="proc-dirs-pills">${pills}</div>
+              <div>
+                <button class="btn btn-xs" data-action="goto-dirs" type="button">前往托管目录搜索/管理 →</button>
+              </div>
+            </div>
+          </td>
+        </tr>
+      `);
+    }
+  }
+
+  procBody.innerHTML = rows.join('');
+}
+
+function renderGroupedDirList<T extends { path: string }>(
+  items: T[],
+  emptyText: string,
+  renderCard: (item: T) => string,
+  forceExpand: boolean
+): string {
+  if (items.length === 0) {
+    return `<div class="empty-cell">${escapeHtml(emptyText)}</div>`;
+  }
+
+  if (!dirGroupByParent || items.length <= 6) {
+    return items.map(renderCard).join('');
+  }
+
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const { parent } = splitPath(item.path);
+    const key = parent || '/';
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(item);
+    else groups.set(key, [item]);
+  }
+
+  const sortedEntries = Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  return sortedEntries
+    .map(([parent, list], idx) => {
+      const openAttr = forceExpand || idx === 0 ? ' open' : '';
+      return `
+        <details class="dir-group"${openAttr}>
+          <summary class="dir-group-header" title="${escapeHtml(parent)}">
+            <span class="dir-group-title mono">
+              <span class="dir-group-chevron">▸</span>
+              <span>${escapeHtml(shortenParent(parent, 44))}</span>
+            </span>
+            <span class="badge badge-muted">${list.length}</span>
+          </summary>
+          ${list.map(renderCard).join('')}
+        </details>
+      `;
+    })
+    .join('');
+}
+
+function renderManagedDirCard(d: ManagedDirItem, isRunning: boolean): string {
+  const { name, parent } = splitPath(d.path);
+  const statusBadge = !d.exists
+    ? '<span class="badge badge-err">不存在</span>'
+    : !isRunning
+      ? '<span class="badge badge-muted">未启动</span>'
+      : d.inRunningHub
+        ? '<span class="badge badge-ok">已生效</span>'
+        : '<span class="badge badge-warn">待重启</span>';
+
+  return `
+    <div class="dir-card" title="${escapeHtml(d.path)}">
+      <div class="dir-card-main">
+        <div class="dir-card-line1">
+          <span class="path-name mono">${escapeHtml(name)}</span>
+          ${statusBadge}
+        </div>
+        <div class="dir-card-line2">
+          <span class="path-parent" title="${escapeHtml(parent)}">${escapeHtml(shortenParent(parent, 46))}</span>
+        </div>
+      </div>
+      <div class="dir-card-actions">
+        <button class="btn btn-sm btn-danger-ghost" data-action="remove-dir" data-path="${escapeHtml(d.path)}" type="button">移除</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderDiscoveredDirCard(d: DiscoveredWorkspace): string {
+  const { name, parent } = splitPath(d.path);
+  const lastSeen = d.lastSeenAt ? d.lastSeenAt.slice(0, 16).replace('T', ' ') : '-';
+
+  return `
+    <div class="dir-card" title="${escapeHtml(d.path)}">
+      <div class="dir-card-main">
+        <div class="dir-card-line1">
+          <span class="path-name mono">${escapeHtml(name)}</span>
+          <span class="badge badge-muted">${formatSourceLabel(d.source)}</span>
+        </div>
+        <div class="dir-card-line2">
+          <span class="path-parent" title="${escapeHtml(parent)}">${escapeHtml(shortenParent(parent, 40))}</span>
+          <span class="mono">${escapeHtml(lastSeen)}</span>
+        </div>
+      </div>
+      <div class="dir-card-actions">
+        <button class="btn btn-sm btn-primary" data-action="adopt-dir" data-path="${escapeHtml(d.path)}" type="button">纳入</button>
+        <button class="btn btn-sm" data-action="ignore-dir" data-path="${escapeHtml(d.path)}" type="button">忽略</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderDirs(s: HubStatusSnapshot) {
+  const q = dirSearchQuery.trim().toLowerCase();
+  const isRunning = s.state === 'running';
+
+  const filteredManaged = s.managedDirs.filter((d) => {
+    if (dirFilter === 'missing' && d.exists) return false;
+    if (dirFilter === 'pending' && !(isRunning && d.exists && !d.inRunningHub)) return false;
+    if (!q) return true;
+    return d.path.toLowerCase().includes(q) || splitPath(d.path).name.toLowerCase().includes(q);
+  });
+
+  const filteredDiscovered = s.discoveredDirs.filter((d) => {
+    if (!q) return true;
+    return d.path.toLowerCase().includes(q) || splitPath(d.path).name.toLowerCase().includes(q);
+  });
+
+  const summaryEl = el<HTMLSpanElement>('dir-match-summary');
+  if (q || dirFilter !== 'all') {
+    summaryEl.textContent = `命中 ${filteredManaged.length}/${s.managedDirs.length} 托管`;
+  } else {
+    summaryEl.textContent = `${s.managedDirs.length} 托管 · ${s.discoveredDirs.length} 发现`;
+  }
+
+  const managedContainer = el<HTMLDivElement>('managed-dirs-container');
+  managedContainer.innerHTML = renderGroupedDirList(
+    filteredManaged,
+    q || dirFilter !== 'all'
+      ? '无匹配条件的托管目录'
+      : '暂无托管目录。启动时将自动导入当前 IDE 窗口目录，或在上方手动添加。',
+    (item) => renderManagedDirCard(item, isRunning),
+    Boolean(q || dirFilter !== 'all')
+  );
+
+  const adoptAllBtn = el<HTMLButtonElement>('btn-adopt-all');
+  adoptAllBtn.classList.toggle('hidden', s.discoveredDirs.length === 0);
+
+  const discContainer = el<HTMLDivElement>('discovered-dirs-container');
+  discContainer.innerHTML = renderGroupedDirList(
+    filteredDiscovered,
+    q ? '无匹配条件的发现目录' : '未发现新的未托管目录',
+    renderDiscoveredDirCard,
+    Boolean(q)
+  );
 }
 
 function renderStatus(s: HubStatusSnapshot) {
   currentStatus = s;
+  hideInitError();
 
   // Top bar
   const dot = el<HTMLSpanElement>('status-dot');
@@ -264,22 +671,22 @@ function renderStatus(s: HubStatusSnapshot) {
 
   const ideBadge = el<HTMLSpanElement>('ide-badge');
   if (s.ide.takeoverActive && s.ide.pointsToManagedPort) {
-    ideBadge.textContent = `已接管 IDE (:${s.config.port})`;
+    ideBadge.textContent = `已接管 (:${s.config.port})`;
     ideBadge.className = 'badge badge-info';
   } else if (s.ide.takeoverActive) {
-    ideBadge.textContent = 'IDE 指向其他 serverUrl';
+    ideBadge.textContent = '其他 serverUrl';
     ideBadge.className = 'badge badge-warn';
   } else {
-    ideBadge.textContent = 'IDE 默认模式';
+    ideBadge.textContent = 'IDE 默认';
     ideBadge.className = 'badge badge-muted';
   }
 
   const isoBadge = el<HTMLSpanElement>('isolation-badge');
   if (s.sidebarIsolation.isolated) {
-    isoBadge.textContent = '已按窗口隔离';
+    isoBadge.textContent = '窗口已隔离';
     isoBadge.className = 'badge badge-ok';
   } else {
-    isoBadge.textContent = '未隔离（全量可见）';
+    isoBadge.textContent = '未隔离';
     isoBadge.className = 'badge badge-warn';
   }
 
@@ -287,26 +694,26 @@ function renderStatus(s: HubStatusSnapshot) {
   metaParts.push(`127.0.0.1:${s.runtime?.port ?? s.config.port}`);
   if (s.runtime?.hubPid && s.state === 'running') {
     metaParts.push(`PID ${s.runtime.hubPid}`);
-    metaParts.push(`运行时长 ${formatDuration(s.runtime.hubStartedAt)}`);
+    metaParts.push(`${formatDuration(s.runtime.hubStartedAt)}`);
   }
   if (s.currentBinaryVersion) {
-    metaParts.push(`agy v${s.currentBinaryVersion}`);
+    metaParts.push(`v${s.currentBinaryVersion}`);
   }
-  if (s.runtime?.activeRunningConversations !== null && s.runtime?.activeRunningConversations !== undefined) {
-    metaParts.push(`运行中对话 ${s.runtime.activeRunningConversations}`);
+  if (
+    s.runtime?.activeRunningConversations !== null &&
+    s.runtime?.activeRunningConversations !== undefined
+  ) {
+    metaParts.push(`对话 ${s.runtime.activeRunningConversations}`);
   }
-  metaParts.push(`launchd: ${s.launchd.loaded ? '托管中' : '未加载'}`);
   metaParts.push(
-    s.ideBridge.installed
-      ? `IDE Bridge: ${s.ideBridge.connectedWindows.length} 窗在线`
-      : 'IDE Bridge: 未安装'
+    s.ideBridge.installed ? `Bridge ${s.ideBridge.connectedWindows.length} 窗` : 'Bridge 未装'
   );
   el<HTMLDivElement>('status-meta').textContent = metaParts.join(' · ');
 
   const primaryBtn = el<HTMLButtonElement>('btn-primary-daemon');
-  primaryBtn.textContent = s.state === 'running' ? '重启 Hub' : '启动共享 Hub';
-  el<HTMLButtonElement>('btn-stop').disabled =
-    busy || (s.state === 'stopped' && !s.launchd.loaded);
+  primaryBtn.textContent = s.state === 'running' ? '重启 Hub' : '启动 Hub';
+
+  syncControlDisabledStates(s);
 
   // Tab counters
   const strayPill = el<HTMLSpanElement>('tab-stray-count');
@@ -315,129 +722,62 @@ function renderStatus(s: HubStatusSnapshot) {
   el<HTMLSpanElement>('tab-dirs-count').textContent = String(s.managedDirs.length);
 
   renderBanners(s);
+  renderProcesses(s);
 
-  // Processes table
-  const cleanupBtn = el<HTMLButtonElement>('btn-cleanup-all');
-  cleanupBtn.classList.toggle('hidden', s.strayProcessCount === 0);
-
-  const procBody = el<HTMLTableSectionElement>('process-tbody');
-  if (s.processes.length === 0) {
-    procBody.innerHTML = `<tr><td colspan="6" class="empty-cell">当前未检测到运行中的 agy --hub 进程</td></tr>`;
-  } else {
-    procBody.innerHTML = s.processes
-      .map((p) => {
-        const roleBadge = p.isManagedHub
-          ? '<span class="badge badge-ok">共享主 Hub</span>'
-          : '<span class="badge badge-warn">游离进程</span>';
-        const staleBadge = p.isStaleBinary
-          ? ' <span class="badge badge-err">旧版二进制</span>'
-          : '';
-        const dirsHtml =
-          p.dirs.length > 0
-            ? `<div class="dir-tags">${p.dirs
-                .map((d) => `<span class="dir-tag mono" title="${escapeHtml(d)}">${escapeHtml(d)}</span>`)
-                .join('')}</div>`
-            : '<span class="muted">（无 --add-dir）</span>';
-        const actionHtml = p.isManagedHub
-          ? '<span class="muted">launchd 守护</span>'
-          : `<button class="btn btn-sm btn-danger-ghost" data-action="kill-pid" data-pid="${p.pid}" type="button">终止</button>`;
-
-        const portDisplay =
-          p.isManagedHub && s.runtime?.internalHubPort && s.runtime.port !== p.port
-            ? `${s.runtime.port} → ${p.port ?? '-'}`
-            : String(p.port ?? '-');
-
-        return `
-          <tr>
-            <td>${roleBadge}${staleBadge}</td>
-            <td class="mono">${p.pid}</td>
-            <td class="mono">${portDisplay}</td>
-            <td class="mono">${escapeHtml(p.startedAt)}</td>
-            <td>${dirsHtml}</td>
-            <td class="col-action">${actionHtml}</td>
-          </tr>
-        `;
-      })
-      .join('');
-  }
-
-  // Settings form
+  // Settings form — ALL 3 switches bind to desired config
   el<HTMLInputElement>('input-port').value = String(s.config.port);
+  el<HTMLInputElement>('input-poll-interval').value = String(s.config.pollIntervalSec);
   el<HTMLInputElement>('toggle-takeover').checked = s.config.takeoverIde;
-  el<HTMLInputElement>('toggle-isolation').checked = s.sidebarIsolation.isolated;
+  el<HTMLInputElement>('toggle-isolation').checked = s.config.isolateByWorkspace;
   el<HTMLInputElement>('toggle-autoadopt').checked = s.config.autoAdoptOnIdle;
+
+  const takeoverDrifted =
+    (s.config.takeoverIde && !(s.ide.takeoverActive && s.ide.pointsToManagedPort)) ||
+    (!s.config.takeoverIde && s.ide.takeoverActive);
+  el<HTMLSpanElement>('badge-drift-takeover').classList.toggle('hidden', !takeoverDrifted);
+
+  const isolationDrifted =
+    (s.config.isolateByWorkspace && !s.sidebarIsolation.isolated) ||
+    (!s.config.isolateByWorkspace && s.sidebarIsolation.currentWorkspaceFilter);
+  el<HTMLSpanElement>('badge-drift-isolation').classList.toggle('hidden', !isolationDrifted);
+
+  const waitingIdle =
+    s.config.autoAdoptOnIdle &&
+    (s.runtime?.pendingAutoAdoptDirs?.length ?? 0) > 0 &&
+    (s.runtime?.activeRunningConversations ?? 0) > 0;
+  el<HTMLSpanElement>('badge-drift-autoadopt').classList.toggle('hidden', !waitingIdle);
 
   const isoDesc = el<HTMLDivElement>('isolation-desc');
   const grpText = s.sidebarIsolation.groupBy ?? 'none';
   const cwText = s.sidebarIsolation.currentWorkspaceFilter ? '已开启' : '未开启';
-  isoDesc.textContent = `当前侧边栏：分组=${grpText} · Current workspace=${cwText}（开启后每个 IDE 窗口只展示当前工作区项目会话，底层共享 127.0.0.1:${s.config.port} 实时同步）。`;
+  isoDesc.textContent = `实际侧边栏：分组=${grpText} · Current workspace=${cwText}（开启后每个 IDE 窗口各自只看当前仓库会话，底层共享 127.0.0.1:${s.config.port}）。`;
+
+  const patchLabel =
+    s.notificationGuardPatched === true
+      ? '已生效'
+      : s.notificationGuardPatched === false
+        ? '未命中（需检查）'
+        : '待首次加载';
+  const homeNote =
+    s.launchd.isIsolatedHome && !s.launchd.isCustomLabel
+      ? `${s.launchd.dataHomeDir ?? '-'} (隔离数据目录 / 全局 launchd 标签)`
+      : (s.launchd.dataHomeDir ?? '-');
 
   el<HTMLDivElement>('system-kv').innerHTML = `
     <span><strong>agy:</strong> ${escapeHtml(s.currentBinaryPath)}</span>
-    <span><strong>app_data_dir:</strong> ${escapeHtml(s.config.appDataDir)}</span>
-    <span><strong>IDE settings:</strong> ${escapeHtml(s.ide.serverUrlMasked ?? '未设置 serverUrl（默认模式）')}</span>
+    <span><strong>数据目录:</strong> ${escapeHtml(homeNote)}</span>
+    <span><strong>IDE settings:</strong> ${escapeHtml(s.ide.serverUrlMasked ?? '未设置（默认模式）')}</span>
+    <span><strong>通知隔离补丁:</strong> ${escapeHtml(patchLabel)}</span>
     <span><strong>LaunchAgent:</strong> ${escapeHtml(s.launchd.label)}</span>
   `;
 
-  // Managed dirs table
-  const managedBody = el<HTMLTableSectionElement>('managed-dirs-tbody');
-  if (s.managedDirs.length === 0) {
-    managedBody.innerHTML = `<tr><td colspan="4" class="empty-cell">暂无托管目录。启动时将自动导入当前 IDE 窗口目录，或在上方手动添加。</td></tr>`;
-  } else {
-    managedBody.innerHTML = s.managedDirs
-      .map((d) => {
-        const diskBadge = d.exists
-          ? '<span class="badge badge-ok">存在</span>'
-          : '<span class="badge badge-err">不存在</span>';
-        const activeBadge =
-          s.state !== 'running'
-            ? '<span class="badge badge-muted">未启动</span>'
-            : d.inRunningHub
-              ? '<span class="badge badge-ok">已生效</span>'
-              : '<span class="badge badge-warn">待重启生效</span>';
-        return `
-          <tr>
-            <td class="mono">${escapeHtml(d.path)}</td>
-            <td>${diskBadge}</td>
-            <td>${activeBadge}</td>
-            <td class="col-action">
-              <button class="btn btn-sm btn-danger-ghost" data-action="remove-dir" data-path="${escapeHtml(d.path)}" type="button">移除</button>
-            </td>
-          </tr>
-        `;
-      })
-      .join('');
-  }
-
-  // Discovered dirs table
-  const adoptAllBtn = el<HTMLButtonElement>('btn-adopt-all');
-  adoptAllBtn.classList.toggle('hidden', s.discoveredDirs.length === 0);
-
-  const discBody = el<HTMLTableSectionElement>('discovered-dirs-tbody');
-  if (s.discoveredDirs.length === 0) {
-    discBody.innerHTML = `<tr><td colspan="4" class="empty-cell">未发现新的未托管目录</td></tr>`;
-  } else {
-    discBody.innerHTML = s.discoveredDirs
-      .map(
-        (d) => `
-        <tr>
-          <td class="mono">${escapeHtml(d.path)}</td>
-          <td><span class="badge badge-muted">${formatSourceLabel(d.source)}</span></td>
-          <td class="mono">${escapeHtml(d.lastSeenAt ? d.lastSeenAt.slice(0, 16).replace('T', ' ') : '-')}</td>
-          <td class="col-action">
-            <button class="btn btn-sm btn-primary" data-action="adopt-dir" data-path="${escapeHtml(d.path)}" type="button">纳入并重启</button>
-            <button class="btn btn-sm" data-action="ignore-dir" data-path="${escapeHtml(d.path)}" type="button">忽略</button>
-          </td>
-        </tr>
-      `
-      )
-      .join('');
-  }
+  renderDirs(s);
 }
 
 function renderLogs(logs: LogReadResult) {
   currentLogs = logs;
-  el<HTMLDivElement>('log-path-label').textContent = `${logs.logPath}（共 ${logs.totalLines} 行，展示末尾 ${logs.lines.length} 行）`;
+  el<HTMLDivElement>('log-path-label').textContent =
+    `${logs.logPath}（共 ${logs.totalLines} 行，展示末尾 ${logs.lines.length} 行）`;
   const filter = el<HTMLSelectElement>('log-filter').value;
   const filtered =
     filter === 'warn'
@@ -454,7 +794,12 @@ async function refreshStatus(silent = false) {
     if (res.status) renderStatus(res.status);
     if (!silent) showToast('状态已刷新', 'ok');
   } catch (err) {
-    showToast(`刷新失败：${err instanceof Error ? err.message : String(err)}`, 'err');
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!currentStatus) {
+      showInitError(msg);
+    } else {
+      showToast(`刷新失败：${msg}`, 'err');
+    }
   }
 }
 
@@ -465,7 +810,8 @@ async function refreshLogs() {
     const res = await callTool('app_get_logs', { lines: 250 });
     if (res.logs) renderLogs(res.logs);
   } catch (err) {
-    el<HTMLPreElement>('log-viewer').textContent = `日志读取失败：${err instanceof Error ? err.message : String(err)}`;
+    el<HTMLPreElement>('log-viewer').textContent =
+      `日志读取失败：${err instanceof Error ? err.message : String(err)}`;
   } finally {
     logsFetching = false;
   }
@@ -524,6 +870,8 @@ function bindEvents() {
     });
   });
 
+  el('btn-close-toast').addEventListener('click', hideToast);
+  el('btn-retry-init').addEventListener('click', () => void refreshStatus(false));
   el('btn-refresh').addEventListener('click', () => void refreshStatus(false));
 
   el('btn-primary-daemon').addEventListener('click', () => {
@@ -532,6 +880,7 @@ function bindEvents() {
   });
 
   el('btn-reload-ide').addEventListener('click', () => {
+    if (!currentStatus?.ideBridge.installed) return;
     void runAction(() => callTool('app_control_daemon', { action: 'reload_windows' }));
   });
 
@@ -540,6 +889,9 @@ function bindEvents() {
   });
 
   el('btn-rollback').addEventListener('click', () => {
+    if (currentStatus && !currentStatus.ide.takeoverActive && !currentStatus.config.takeoverIde) {
+      return;
+    }
     void runAction(() =>
       callTool('app_control_daemon', { action: 'rollback', stopDaemon: false })
     );
@@ -548,6 +900,15 @@ function bindEvents() {
   el('btn-save-port').addEventListener('click', () => {
     const portVal = Number(el<HTMLInputElement>('input-port').value);
     void runAction(() => callTool('app_update_settings', { port: portVal }));
+  });
+
+  el('btn-save-poll').addEventListener('click', () => {
+    const val = Number(el<HTMLInputElement>('input-poll-interval').value);
+    if (!Number.isFinite(val) || val < 5 || val > 300) {
+      showToast('轮询间隔须为 5–300 之间的整数秒', 'err');
+      return;
+    }
+    void runAction(() => callTool('app_update_settings', { pollIntervalSec: Math.round(val) }));
   });
 
   el<HTMLInputElement>('toggle-takeover').addEventListener('change', (ev) => {
@@ -598,6 +959,21 @@ function bindEvents() {
     });
   });
 
+  el<HTMLInputElement>('input-dir-search').addEventListener('input', (ev) => {
+    dirSearchQuery = (ev.target as HTMLInputElement).value;
+    if (currentStatus) renderDirs(currentStatus);
+  });
+
+  el<HTMLSelectElement>('select-dir-filter').addEventListener('change', (ev) => {
+    dirFilter = (ev.target as HTMLSelectElement).value as DirFilter;
+    if (currentStatus) renderDirs(currentStatus);
+  });
+
+  el<HTMLInputElement>('toggle-dir-group').addEventListener('change', (ev) => {
+    dirGroupByParent = (ev.target as HTMLInputElement).checked;
+    if (currentStatus) renderDirs(currentStatus);
+  });
+
   el('log-filter').addEventListener('change', () => {
     if (currentLogs) renderLogs(currentLogs);
   });
@@ -607,7 +983,11 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && activeTab === 'logs' && el<HTMLInputElement>('toggle-log-poll').checked) {
+    if (
+      !document.hidden &&
+      activeTab === 'logs' &&
+      el<HTMLInputElement>('toggle-log-poll').checked
+    ) {
       void refreshLogs();
     }
   });
@@ -635,7 +1015,21 @@ function bindEvents() {
     if (!btn) return;
     const action = btn.dataset.action;
 
-    if (action === 'view-logs') {
+    if (action === 'toggle-banners') {
+      bannersExpanded = !bannersExpanded;
+      if (currentStatus) renderBanners(currentStatus);
+    } else if (action === 'copy-cmd' && btn.dataset.cmd) {
+      void copyText(btn.dataset.cmd).then((ok) => {
+        showToast(ok ? '已复制诊断命令' : '复制失败，请手动选中复制', ok ? 'ok' : 'err');
+      });
+    } else if (action === 'toggle-proc-dirs') {
+      const pid = Number(btn.dataset.pid);
+      if (Number.isInteger(pid) && pid > 0) {
+        if (expandedProcessPids.has(pid)) expandedProcessPids.delete(pid);
+        else expandedProcessPids.add(pid);
+        if (currentStatus) renderProcesses(currentStatus);
+      }
+    } else if (action === 'view-logs') {
       switchTab('logs');
     } else if (action === 'goto-dirs') {
       switchTab('dirs');
@@ -700,5 +1094,7 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  showToast(`初始化失败：${err instanceof Error ? err.message : String(err)}`, 'err');
+  const msg = err instanceof Error ? err.message : String(err);
+  showInitError(msg);
+  showToast(`初始化失败：${msg}`, 'err');
 });

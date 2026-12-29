@@ -144,4 +144,91 @@ conn.close()
     };
     expect(parsedAfter['antigravity-storage'].sidebarWidth).toBe('298');
   });
+
+  it('maintains exact parity between TS applyIsolationToStorageBucket and real sqlite3 writer across edge cases', async () => {
+    const cases: Array<{ name: string; initialRow: Record<string, unknown> | null; enabled: boolean }> = [
+      { name: 'empty db row enable', initialRow: null, enabled: true },
+      { name: 'empty db row disable', initialRow: null, enabled: false },
+      {
+        name: 'corrupt projectsFilterBy json',
+        initialRow: {
+          'antigravity-storage': {
+            projectsGroupBy: 'none',
+            projectsFilterBy: '{not-valid-json',
+            sidebarWidth: '320',
+          },
+          otherRootKey: 'keep-me',
+        },
+        enabled: true,
+      },
+      {
+        name: 'custom filters preserved on disable',
+        initialRow: {
+          'antigravity-storage': {
+            projectsGroupBy: 'project',
+            projectsFilterBy: '["scheduled","plugins","starred","current_workspace"]',
+          },
+        },
+        enabled: false,
+      },
+      {
+        name: 'idempotent double enable',
+        initialRow: {
+          'antigravity-storage': {
+            projectsGroupBy: 'project',
+            projectsFilterBy: '["scheduled","current_workspace"]',
+          },
+        },
+        enabled: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      const dir = await makeTempDir();
+      const settingsPath = path.join(dir, 'settings.json');
+      const dbPath = path.join(dir, 'state.vscdb');
+      await fs.writeFile(settingsPath, '{}', 'utf8');
+
+      execFileSync('python3', [
+        '-c',
+        `
+import sqlite3, json, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+if sys.argv[2] != "NONE":
+    conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("google.google-antigravity", sys.argv[2]))
+conn.commit()
+conn.close()
+`,
+        dbPath,
+        tc.initialRow === null ? 'NONE' : JSON.stringify(tc.initialRow),
+      ]);
+
+      const prevBucket =
+        tc.initialRow &&
+        typeof tc.initialRow['antigravity-storage'] === 'object' &&
+        tc.initialRow['antigravity-storage'] !== null
+          ? (tc.initialRow['antigravity-storage'] as Record<string, unknown>)
+          : {};
+      const expectedBucket = applyIsolationToStorageBucket(prevBucket, tc.enabled);
+
+      const applied = await applySidebarIsolation({
+        enabled: tc.enabled,
+        ideSettingsPath: settingsPath,
+        stateDbPath: dbPath,
+      });
+      expect(applied.ok, tc.name).toBe(true);
+
+      const rawAfter = execFileSync(
+        'sqlite3',
+        ['-readonly', dbPath, "SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';"],
+        { encoding: 'utf8' }
+      ).trim();
+      const parsedAfter = JSON.parse(rawAfter) as Record<string, unknown>;
+      expect(parsedAfter['antigravity-storage'], tc.name).toEqual(expectedBucket);
+      if (tc.initialRow?.otherRootKey) {
+        expect(parsedAfter.otherRootKey, tc.name).toBe('keep-me');
+      }
+    }
+  });
 });

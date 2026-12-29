@@ -9,6 +9,7 @@ import {
   getLogPath,
   isDirectory,
   loadConfig,
+  probeHealthz,
   redactSensitive,
   saveConfig,
   saveRuntimeState,
@@ -47,17 +48,6 @@ async function rotateLogIfNeeded(homeDir: string): Promise<void> {
     }
   } catch {
     // ignore
-  }
-}
-
-async function probeHealthz(port: number): Promise<boolean> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/healthz`, {
-      signal: AbortSignal.timeout(2500),
-    });
-    return res.ok;
-  } catch {
-    return false;
   }
 }
 
@@ -123,6 +113,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
         lastError: msg,
         activeRunningConversations: null,
         pendingAutoAdoptDirs: [],
+        notificationGuardPatched: null,
         updatedAt: new Date().toISOString(),
       },
       homeDir
@@ -133,6 +124,28 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   const csrfToken = crypto.randomUUID();
   const internalHubPort = await allocateFreeLoopbackPort(config.port);
   let liveIsolateByWorkspace = config.isolateByWorkspace;
+  let activePollIntervalSec = config.pollIntervalSec;
+  const stateRef: { current: DaemonRuntimeState } = {
+    current: {
+      supervisorPid: process.pid,
+      hubPid: null,
+      port: config.port,
+      internalHubPort,
+      startedAt,
+      hubStartedAt: null,
+      agyVersion: binInfo.version,
+      serverVersion: null,
+      runningBinaryInode: binInfo.inode,
+      activeDirs: [],
+      healthy: false,
+      lastHealthCheckAt: null,
+      lastError: null,
+      activeRunningConversations: null,
+      pendingAutoAdoptDirs: [],
+      notificationGuardPatched: null,
+      updatedAt: startedAt,
+    },
+  };
 
   let proxy: LoopbackProxyHandle;
   try {
@@ -144,6 +157,16 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
       getActiveWindowDirs: async () => {
         const windows = await readLiveIdeBridgeWindows(homeDir);
         return windows.flatMap((w) => w.dirs);
+      },
+      onMainJsPatchStatus: ({ patched, url }) => {
+        stateRef.current.notificationGuardPatched = patched;
+        stateRef.current.updatedAt = new Date().toISOString();
+        void appendRedactedLog(
+          patched ? 'INFO' : 'WARN',
+          `[proxy] main.js notification guard patch ${patched ? 'applied' : 'NOT MATCHED'} (${url})`,
+          homeDir
+        );
+        void saveRuntimeState(stateRef.current, homeDir).catch(() => {});
       },
       onError: (msg) => {
         void appendRedactedLog('WARN', `[proxy] ${msg}`, homeDir);
@@ -173,6 +196,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
         lastError: msg,
         activeRunningConversations: null,
         pendingAutoAdoptDirs: [],
+        notificationGuardPatched: null,
         updatedAt: new Date().toISOString(),
       },
       homeDir
@@ -198,23 +222,10 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   ];
 
   const state: DaemonRuntimeState = {
-    supervisorPid: process.pid,
-    hubPid: null,
-    port: config.port,
-    internalHubPort,
-    startedAt,
-    hubStartedAt: null,
-    agyVersion: binInfo.version,
-    serverVersion: null,
-    runningBinaryInode: binInfo.inode,
+    ...stateRef.current,
     activeDirs: validDirs,
-    healthy: false,
-    lastHealthCheckAt: null,
-    lastError: null,
-    activeRunningConversations: null,
-    pendingAutoAdoptDirs: [],
-    updatedAt: startedAt,
   };
+  stateRef.current = state;
 
   await appendRedactedLog(
     'INFO',
@@ -415,7 +426,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     if (shuttingDown || pollInFlight) return;
     pollInFlight = true;
     try {
-      const healthy = await probeHealthz(config.port);
+      const healthy = await probeHealthz(config.port, 2500);
       state.healthy = healthy;
       state.lastHealthCheckAt = new Date().toISOString();
 
@@ -429,11 +440,24 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
           csrfToken
         );
 
-        // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace toggles
+        // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace / pollIntervalSec toggles
         let liveConfig: AgyHubConfig = config;
         try {
           liveConfig = await loadConfig(homeDir);
           liveIsolateByWorkspace = liveConfig.isolateByWorkspace;
+          if (liveConfig.pollIntervalSec !== activePollIntervalSec) {
+            activePollIntervalSec = liveConfig.pollIntervalSec;
+            if (pollTimer) {
+              clearInterval(pollTimer);
+            }
+            pollTimer = setInterval(() => void pollOnce(), activePollIntervalSec * 1000);
+            pollTimer.unref();
+            await appendRedactedLog(
+              'INFO',
+              `Rescheduled supervisor poll interval to ${activePollIntervalSec}s`,
+              homeDir
+            );
+          }
         } catch {
           // keep startup config on transient error
         }

@@ -3,12 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  LAUNCHD_LABEL,
   atomicWriteFile,
   getDefaultConfig,
+  getLaunchdLabel,
+  isCustomLaunchdLabel,
+  isIsolatedDataHome,
   loadConfig,
   maskServerUrl,
+  parseLogLinesOption,
   redactSensitive,
   saveConfig,
+  saveRuntimeState,
   validatePort,
 } from '../src/core/config.js';
 import { AgyHubController } from '../src/core/controller.js';
@@ -114,6 +120,73 @@ describe('config and sensitive redaction', () => {
     const logs = await ctrl.readLogs(Number.NaN);
     expect(logs.totalLines).toBe(250);
     expect(logs.lines).toHaveLength(200);
+  });
+
+  it('strictly validates CLI --lines option and rejects non-numeric/negative/out-of-range values', () => {
+    expect(parseLogLinesOption('10')).toBe(10);
+    expect(parseLogLinesOption('120')).toBe(120);
+    expect(parseLogLinesOption('1000')).toBe(1000);
+    expect(parseLogLinesOption(' 50 ')).toBe(50);
+
+    for (const bad of ['abc', '-5', '0', '9', '1001', '12.5', '10abc', '', '   ']) {
+      expect(() => parseLogLinesOption(bad)).toThrow(/Invalid --lines value/);
+    }
+  });
+
+  it('supports AGY_HUB_LAUNCHD_LABEL override and distinguishes isolated AGY_HUB_HOME in status', async () => {
+    const prevLabel = process.env.AGY_HUB_LAUNCHD_LABEL;
+    try {
+      delete process.env.AGY_HUB_LAUNCHD_LABEL;
+      expect(getLaunchdLabel()).toBe(LAUNCHD_LABEL);
+      expect(isCustomLaunchdLabel()).toBe(false);
+
+      process.env.AGY_HUB_LAUNCHD_LABEL = 'com.test.agy-hub-sandbox';
+      expect(getLaunchdLabel()).toBe('com.test.agy-hub-sandbox');
+      expect(isCustomLaunchdLabel()).toBe(true);
+
+      // Invalid label with spaces/slashes falls back safely
+      process.env.AGY_HUB_LAUNCHD_LABEL = 'bad label/../../x';
+      expect(getLaunchdLabel()).toBe(LAUNCHD_LABEL);
+
+      const home = await makeTempDir();
+      process.env.AGY_HUB_LAUNCHD_LABEL = 'com.test.agy-hub-sandbox';
+      await saveRuntimeState(
+        {
+          supervisorPid: null,
+          hubPid: null,
+          port: 4400,
+          startedAt: new Date().toISOString(),
+          hubStartedAt: null,
+          agyVersion: null,
+          serverVersion: null,
+          runningBinaryInode: null,
+          activeDirs: [],
+          healthy: false,
+          lastHealthCheckAt: null,
+          lastError: null,
+          activeRunningConversations: null,
+          pendingAutoAdoptDirs: [],
+          notificationGuardPatched: false,
+          updatedAt: new Date().toISOString(),
+        },
+        home
+      );
+      expect(isIsolatedDataHome(home)).toBe(true);
+      const ctrl = new AgyHubController(home);
+      const status = await ctrl.getStatus();
+      expect(status.launchd.label).toBe('com.test.agy-hub-sandbox');
+      expect(status.launchd.isCustomLabel).toBe(true);
+      expect(status.launchd.isIsolatedHome).toBe(true);
+      expect(status.launchd.dataHomeDir).toBe(home);
+      expect(status.notificationGuardPatched).toBe(false);
+
+      const pollRes = await ctrl.updateSettings({ pollIntervalSec: 45 });
+      expect(pollRes.ok).toBe(true);
+      expect(pollRes.status?.config.pollIntervalSec).toBe(45);
+    } finally {
+      if (prevLabel === undefined) delete process.env.AGY_HUB_LAUNCHD_LABEL;
+      else process.env.AGY_HUB_LAUNCHD_LABEL = prevLabel;
+    }
   });
 });
 

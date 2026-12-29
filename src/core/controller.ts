@@ -12,10 +12,13 @@ import {
   dedupeDirs,
   getHomeDir,
   getLogPath,
+  isCustomLaunchdLabel,
   isDirectory,
+  isIsolatedDataHome,
   loadConfig,
   loadRuntimeState,
   normalizeDirPath,
+  probeHealthz,
   redactSensitive,
   saveConfig,
   validatePort,
@@ -40,17 +43,6 @@ import {
   terminateStrayHubProcesses,
 } from './process-scanner.js';
 import { discoverIdeWorkspaces } from './workspace-scanner.js';
-
-async function probeHealthz(port: number): Promise<boolean> {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/healthz`, {
-      signal: AbortSignal.timeout(2000),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
 
 async function waitForHubReady(
   port: number,
@@ -102,11 +94,17 @@ export class AgyHubController {
   }
 
   async getStatus(): Promise<HubStatusSnapshot> {
-    const [config, runtime, launchd] = await Promise.all([
+    const [config, runtime, rawLaunchd] = await Promise.all([
       loadConfig(this.homeDir),
       loadRuntimeState(this.homeDir),
       getLaunchdStatus(),
     ]);
+    const launchd = {
+      ...rawLaunchd,
+      dataHomeDir: this.homeDir,
+      isIsolatedHome: isIsolatedDataHome(this.homeDir),
+      isCustomLabel: isCustomLaunchdLabel(),
+    };
 
     const [binInfo, ide, ideBridge, sidebarIsolation] = await Promise.all([
       getBinaryInfo(config.agyBinPath),
@@ -186,6 +184,7 @@ export class AgyHubController {
       strayProcessCount,
       managedDirs,
       discoveredDirs,
+      notificationGuardPatched: runtime?.notificationGuardPatched ?? null,
       configNeedsRestart,
     };
   }
@@ -414,12 +413,18 @@ export class AgyHubController {
     const needRestart =
       status.state === 'running' &&
       (prev.port !== next.port || (!prev.takeoverIde && next.takeoverIde));
+    const pollChanged = prev.pollIntervalSec !== next.pollIntervalSec;
+
+    let msg = '配置已保存。';
+    if (needRestart) {
+      msg = '配置已保存。点击「重启 Hub」使新端口/接管配置生效。';
+    } else if (pollChanged && status.state === 'running') {
+      msg = `配置已保存，轮询间隔已设为 ${next.pollIntervalSec}s（将在下次心跳自动热生效）。`;
+    }
 
     return {
       ok: true,
-      message: needRestart
-        ? '配置已保存。点击「重启 Hub」使新端口/接管配置生效。'
-        : '配置已保存。',
+      message: msg,
       status,
     };
   }

@@ -15,7 +15,7 @@
     "build": "tsc && node scripts/build-mcp-app.mjs --strict && node scripts/build-ide-bridge.mjs",
     "build:app": "node scripts/build-mcp-app.mjs --strict",
     "build:bridge": "node scripts/build-ide-bridge.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.app.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "mcp": "tsx src/cli/index.ts mcp",

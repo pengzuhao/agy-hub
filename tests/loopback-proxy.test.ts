@@ -562,4 +562,73 @@ describe('loopback proxy host/origin guards and CSRF bridging', () => {
     );
     expect(evilNotify.status).toBe(403);
   });
+
+  it('reports notificationGuardPatched status accurately for matched and unmatched main.js bundles', async () => {
+    const matchedUpstream = await startMockHub('csrf-match');
+    const matchedPort = await allocateFreeLoopbackPort(matchedUpstream.port);
+    const matchEvents: Array<{ patched: boolean; url: string }> = [];
+    const matchedProxy = await startLoopbackProxy({
+      listenPort: matchedPort,
+      upstreamPort: matchedUpstream.port,
+      hubCsrfToken: 'csrf-match',
+      onMainJsPatchStatus: (info) => matchEvents.push(info),
+    });
+    cleanups.push(() => matchedProxy.close());
+
+    expect(matchedProxy.getNotificationGuardStatus()).toEqual({ patched: null, url: null });
+    const resMatched = await fetch(`http://127.0.0.1:${matchedPort}/main.js?v=m1`);
+    expect(resMatched.status).toBe(200);
+    expect(matchEvents).toEqual([{ patched: true, url: '/main.js?v=m1' }]);
+    expect(matchedProxy.getNotificationGuardStatus()).toEqual({
+      patched: true,
+      url: '/main.js?v=m1',
+    });
+
+    // Unmatched main.js upstream (simulates official agy bundle rename/change)
+    const unmatchedServer = http.createServer((req, res) => {
+      if (req.url?.startsWith('/main.js')) {
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+        res.end('console.log("changed bundle layout");');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+    });
+    const unmatchedUpstreamPort = await new Promise<number>((resolve, reject) => {
+      unmatchedServer.once('error', reject);
+      unmatchedServer.listen(0, '127.0.0.1', () => {
+        const addr = unmatchedServer.address();
+        if (addr && typeof addr === 'object') resolve(addr.port);
+        else reject(new Error('no address'));
+      });
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          unmatchedServer.closeAllConnections();
+          unmatchedServer.close(() => resolve());
+        })
+    );
+
+    const unmatchedPort = await allocateFreeLoopbackPort(unmatchedUpstreamPort);
+    const missEvents: Array<{ patched: boolean; url: string }> = [];
+    const missErrors: string[] = [];
+    const unmatchedProxy = await startLoopbackProxy({
+      listenPort: unmatchedPort,
+      upstreamPort: unmatchedUpstreamPort,
+      hubCsrfToken: 'csrf-miss',
+      onMainJsPatchStatus: (info) => missEvents.push(info),
+      onError: (msg) => missErrors.push(msg),
+    });
+    cleanups.push(() => unmatchedProxy.close());
+
+    const resMiss = await fetch(`http://127.0.0.1:${unmatchedPort}/main.js?v=m2`);
+    expect(resMiss.status).toBe(200);
+    expect(missEvents).toEqual([{ patched: false, url: '/main.js?v=m2' }]);
+    expect(unmatchedProxy.getNotificationGuardStatus()).toEqual({
+      patched: false,
+      url: '/main.js?v=m2',
+    });
+    expect(missErrors.some((m) => m.includes('did not match'))).toBe(true);
+  });
 });

@@ -5,12 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { LaunchdStatus } from '../types.js';
-import { LAUNCHD_LABEL, getHomeDir, getLogPath, pathExists } from './config.js';
+import { getHomeDir, getLaunchdLabel, getLogPath, pathExists } from './config.js';
 
 const execFileAsync = promisify(execFile);
 
-export function getLaunchAgentPlistPath(): string {
-  return path.join(os.homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
+export function getLaunchAgentPlistPath(label = getLaunchdLabel()): string {
+  return path.join(os.homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
 }
 
 function getUid(): number {
@@ -94,13 +94,13 @@ export function renderLaunchAgentPlist(params: {
 `;
 }
 
-export async function getLaunchdStatus(): Promise<LaunchdStatus> {
-  const plistPath = getLaunchAgentPlistPath();
+export async function getLaunchdStatus(label = getLaunchdLabel()): Promise<LaunchdStatus> {
+  const plistPath = getLaunchAgentPlistPath(label);
   const installed = await pathExists(plistPath);
 
   if (process.platform !== 'darwin') {
     return {
-      label: LAUNCHD_LABEL,
+      label,
       plistPath,
       installed,
       loaded: false,
@@ -109,13 +109,13 @@ export async function getLaunchdStatus(): Promise<LaunchdStatus> {
     };
   }
 
-  const target = `gui/${getUid()}/${LAUNCHD_LABEL}`;
+  const target = `gui/${getUid()}/${label}`;
   try {
     const { stdout } = await execFileAsync('launchctl', ['print', target], { timeout: 4000 });
     const pidMatch = stdout.match(/\bpid\s*=\s*(\d+)/);
     const stateMatch = stdout.match(/\bstate\s*=\s*([^\n]+)/);
     return {
-      label: LAUNCHD_LABEL,
+      label,
       plistPath,
       installed,
       loaded: true,
@@ -124,7 +124,7 @@ export async function getLaunchdStatus(): Promise<LaunchdStatus> {
     };
   } catch {
     return {
-      label: LAUNCHD_LABEL,
+      label,
       plistPath,
       installed,
       loaded: false,
@@ -134,12 +134,15 @@ export async function getLaunchdStatus(): Promise<LaunchdStatus> {
   }
 }
 
-export async function installAndStartLaunchAgent(homeDir = getHomeDir()): Promise<void> {
+export async function installAndStartLaunchAgent(
+  homeDir = getHomeDir(),
+  label = getLaunchdLabel()
+): Promise<void> {
   if (process.platform !== 'darwin') {
     throw new Error('launchd LaunchAgent management requires macOS.');
   }
 
-  const plistPath = getLaunchAgentPlistPath();
+  const plistPath = getLaunchAgentPlistPath(label);
   const nodePath = await resolveStableNodePath();
   const cliPath = resolveDistCliPath();
   if (!(await pathExists(cliPath))) {
@@ -151,7 +154,7 @@ export async function installAndStartLaunchAgent(homeDir = getHomeDir()): Promis
   await fs.mkdir(path.dirname(logPath), { recursive: true });
 
   const plist = renderLaunchAgentPlist({
-    label: LAUNCHD_LABEL,
+    label,
     nodePath,
     cliPath,
     homeDir,
@@ -160,8 +163,8 @@ export async function installAndStartLaunchAgent(homeDir = getHomeDir()): Promis
   await fs.writeFile(plistPath, plist, { encoding: 'utf8', mode: 0o644 });
 
   const domain = `gui/${getUid()}`;
-  const serviceTarget = `${domain}/${LAUNCHD_LABEL}`;
-  const current = await getLaunchdStatus();
+  const serviceTarget = `${domain}/${label}`;
+  const current = await getLaunchdStatus(label);
 
   if (current.loaded) {
     await execFileAsync('launchctl', ['bootout', serviceTarget], { timeout: 5000 }).catch(() => {});
@@ -170,25 +173,31 @@ export async function installAndStartLaunchAgent(homeDir = getHomeDir()): Promis
   await execFileAsync('launchctl', ['kickstart', '-k', serviceTarget], { timeout: 6000 }).catch(() => {});
 }
 
-export async function restartLaunchAgent(homeDir = getHomeDir()): Promise<void> {
+export async function restartLaunchAgent(
+  homeDir = getHomeDir(),
+  label = getLaunchdLabel()
+): Promise<void> {
   if (process.platform !== 'darwin') {
     throw new Error('launchd LaunchAgent management requires macOS.');
   }
-  const current = await getLaunchdStatus();
+  const current = await getLaunchdStatus(label);
   if (!current.installed || !current.loaded) {
-    await installAndStartLaunchAgent(homeDir);
+    await installAndStartLaunchAgent(homeDir, label);
     return;
   }
-  const serviceTarget = `gui/${getUid()}/${LAUNCHD_LABEL}`;
+  const serviceTarget = `gui/${getUid()}/${label}`;
   await execFileAsync('launchctl', ['kickstart', '-k', serviceTarget], { timeout: 6000 });
 }
 
-export async function stopLaunchAgent(removePlist = false): Promise<void> {
+export async function stopLaunchAgent(
+  removePlist = false,
+  label = getLaunchdLabel()
+): Promise<void> {
   if (process.platform !== 'darwin') return;
-  const serviceTarget = `gui/${getUid()}/${LAUNCHD_LABEL}`;
+  const serviceTarget = `gui/${getUid()}/${label}`;
   await execFileAsync('launchctl', ['bootout', serviceTarget], { timeout: 5000 }).catch(() => {});
   if (removePlist) {
-    const plistPath = getLaunchAgentPlistPath();
+    const plistPath = getLaunchAgentPlistPath(label);
     await fs.unlink(plistPath).catch(() => {});
   }
 }

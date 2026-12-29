@@ -16,12 +16,15 @@ export interface LoopbackProxyOptions {
   isWorkspaceIsolationEnabled?: () => boolean;
   /** Returns currently open IDE window workspace directories (for nested/orphan disambiguation). */
   getActiveWindowDirs?: () => Promise<string[]>;
+  /** Called whenever a /main.js bundle is fetched and evaluated for the notification guard patch. */
+  onMainJsPatchStatus?: (info: { patched: boolean; url: string }) => void;
   onError?: (message: string) => void;
 }
 
 export interface LoopbackProxyHandle {
   listenPort: number;
   upstreamPort: number;
+  getNotificationGuardStatus: () => { patched: boolean | null; url: string | null };
   close: () => Promise<void>;
 }
 
@@ -416,9 +419,12 @@ export async function startLoopbackProxy(
     hubCsrfToken,
     isWorkspaceIsolationEnabled = () => true,
     getActiveWindowDirs = async () => [],
+    onMainJsPatchStatus,
     onError,
   } = options;
   const activeSockets = new Set<net.Socket>();
+  let notificationGuardPatched: boolean | null = null;
+  let lastMainJsUrl: string | null = null;
 
   // Bounded short-TTL cache of cascadeId -> workspace URIs from GetAllCascadeTrajectories
   let trajectoryCache = new Map<string, TrajectoryEntry>();
@@ -663,6 +669,14 @@ export async function startLoopbackProxy(
               const plainBuf = encoding === 'gzip' ? await gunzipAsync(rawBuf) : rawBuf;
               const plainText = plainBuf.toString('utf8');
               const { code, patched } = patchMainJsForNotificationGuard(plainText);
+              notificationGuardPatched = patched;
+              lastMainJsUrl = cacheKey;
+              onMainJsPatchStatus?.({ patched, url: cacheKey });
+              if (!patched) {
+                onError?.(
+                  `main.js notification guard pattern did not match (${cacheKey}); per-window notification isolation may be inactive.`
+                );
+              }
               const finalRaw = patched ? Buffer.from(code, 'utf8') : plainBuf;
               const finalGzipped = patched
                 ? await gzipAsync(finalRaw)
@@ -1056,6 +1070,10 @@ export async function startLoopbackProxy(
   return {
     listenPort,
     upstreamPort,
+    getNotificationGuardStatus: () => ({
+      patched: notificationGuardPatched,
+      url: lastMainJsUrl,
+    }),
     close: () =>
       new Promise<void>((resolve) => {
         for (const sock of activeSockets) {

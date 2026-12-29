@@ -98,21 +98,29 @@ async function readGlobalStorageRow(dbPath: string): Promise<string | null> {
 /**
  * Atomically reads, transforms, and updates the `google.google-antigravity` ItemTable row
  * inside a single `BEGIN IMMEDIATE` transaction so concurrent IDE writes to unrelated keys
- * are never clobbered.
+ * are never clobbered. Schema constants are passed from TS (single source of truth) and
+ * parity against `applyIsolationToStorageBucket()` is verified by integration tests.
  */
 async function updateSidebarIsolationAtomic(dbPath: string, enabled: boolean): Promise<void> {
+  const spec = JSON.stringify({
+    rowKey: STORAGE_ROW_KEY,
+    bucketKey: STORAGE_BUCKET_KEY,
+    groupByKey: GROUP_BY_KEY,
+    filterByKey: FILTER_BY_KEY,
+    currentWorkspaceFilter: CURRENT_WORKSPACE_FILTER,
+    defaultFilters: DEFAULT_FILTERS,
+    enabled,
+  });
   const script = `
 import json, sqlite3, sys
 db_path = sys.argv[1]
-row_key = sys.argv[2]
-bucket_key = sys.argv[3]
-enabled = sys.argv[4] == "1"
+spec = json.loads(sys.argv[2])
 
 conn = sqlite3.connect(db_path, timeout=5.0)
 try:
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("BEGIN IMMEDIATE")
-    cur = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (row_key,))
+    cur = conn.execute("SELECT value FROM ItemTable WHERE key = ?", (spec["rowKey"],))
     row = cur.fetchone()
     root = {}
     if row and row[0] is not None:
@@ -122,42 +130,39 @@ try:
             if isinstance(parsed, dict):
                 root = parsed
 
-    prev_bucket = root.get(bucket_key)
+    prev_bucket = root.get(spec["bucketKey"])
     bucket = dict(prev_bucket) if isinstance(prev_bucket, dict) else {}
 
-    filters = ["scheduled", "plugins"]
-    raw_filter = bucket.get("projectsFilterBy")
+    filters = list(spec["defaultFilters"])
+    raw_filter = bucket.get(spec["filterByKey"])
     if isinstance(raw_filter, str) and raw_filter.strip():
         try:
             parsed_filters = json.loads(raw_filter)
             if isinstance(parsed_filters, list):
                 filters = [x for x in parsed_filters if isinstance(x, str) and len(x) > 0]
         except Exception:
-            filters = ["scheduled", "plugins"]
+            filters = list(spec["defaultFilters"])
 
-    if enabled:
-        if "current_workspace" not in filters:
-            filters.append("current_workspace")
-        bucket["projectsGroupBy"] = "project"
+    cw = spec["currentWorkspaceFilter"]
+    if spec["enabled"]:
+        if cw not in filters:
+            filters.append(cw)
+        bucket[spec["groupByKey"]] = "project"
     else:
-        filters = [f for f in filters if f != "current_workspace"]
+        filters = [f for f in filters if f != cw]
 
-    bucket["projectsFilterBy"] = json.dumps(filters, separators=(",", ":"))
-    root[bucket_key] = bucket
+    bucket[spec["filterByKey"]] = json.dumps(filters, separators=(",", ":"))
+    root[spec["bucketKey"]] = bucket
     serialized = json.dumps(root, separators=(",", ":"))
 
-    upd = conn.execute("UPDATE ItemTable SET value = ? WHERE key = ?", (serialized, row_key))
+    upd = conn.execute("UPDATE ItemTable SET value = ? WHERE key = ?", (serialized, spec["rowKey"]))
     if upd.rowcount == 0:
-        conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", (row_key, serialized))
+        conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", (spec["rowKey"], serialized))
     conn.commit()
 finally:
     conn.close()
 `;
-  await execFileAsync(
-    'python3',
-    ['-c', script, dbPath, STORAGE_ROW_KEY, STORAGE_BUCKET_KEY, enabled ? '1' : '0'],
-    { timeout: 8000 }
-  );
+  await execFileAsync('python3', ['-c', script, dbPath, spec], { timeout: 8000 });
 }
 
 export async function readSidebarIsolationStatus(options: {

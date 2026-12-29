@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
+import { parseLogLinesOption } from '../core/config.js';
 import { AgyHubController } from '../core/controller.js';
 import { runSupervisor } from '../daemon/supervisor.js';
 import { startMcpStdioServer } from '../mcp/server.js';
@@ -47,7 +48,21 @@ program
     console.log(
       `Isolation:   ${s.sidebarIsolation.isolated ? 'on (Projects + Current workspace)' : `off (groupBy=${s.sidebarIsolation.groupBy ?? 'none'}, current_workspace=${s.sidebarIsolation.currentWorkspaceFilter})`}`
     );
-    console.log(`launchd:     ${s.launchd.label} (${s.launchd.loaded ? 'loaded' : 'not loaded'})`);
+    const isolatedNote =
+      s.launchd.isIsolatedHome && !s.launchd.isCustomLabel
+        ? ' [isolated AGY_HUB_HOME; global launchd label]'
+        : s.launchd.isCustomLabel
+          ? ' [custom label]'
+          : '';
+    console.log(`Data Home:   ${s.launchd.dataHomeDir ?? '-'}`);
+    console.log(`launchd:     ${s.launchd.label} (${s.launchd.loaded ? 'loaded' : 'not loaded'})${isolatedNote}`);
+    const patchText =
+      s.notificationGuardPatched === true
+        ? 'patched'
+        : s.notificationGuardPatched === false
+          ? 'NOT MATCHED (warning)'
+          : 'pending';
+    console.log(`Guard Patch: ${patchText}`);
     console.log(`Processes:   ${s.processes.length} total, ${s.strayProcessCount} stray`);
     console.log(`Managed:     ${s.managedDirs.length} dir(s)`);
     console.log(`Discovered:  ${s.discoveredDirs.length} new dir(s)`);
@@ -103,10 +118,17 @@ program
 program
   .command('logs')
   .description('Print latest redacted AGY Hub daemon logs')
-  .option('-n, --lines <n>', 'Number of lines to display', '120')
+  .option('-n, --lines <n>', 'Number of lines to display (10..1000)', '120')
   .action(async (opts: { lines: string }) => {
+    let lines: number;
+    try {
+      lines = parseLogLinesOption(opts.lines);
+    } catch (err: unknown) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
     const ctrl = new AgyHubController();
-    const res = await ctrl.readLogs(Number(opts.lines) || 120);
+    const res = await ctrl.readLogs(lines);
     if (res.lines.length === 0) {
       console.log(`(no logs yet at ${res.logPath})`);
       return;

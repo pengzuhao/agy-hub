@@ -15,22 +15,26 @@
           <div class="topbar-heading">
             <h1>AGY Hub</h1>
             <span id="status-badge" class="badge">加载中</span>
-            <span id="ide-badge" class="badge badge-muted">IDE 默认模式</span>
-            <span id="isolation-badge" class="badge badge-muted">窗口隔离检测中</span>
+            <span id="ide-badge" class="badge badge-muted">IDE 默认</span>
+            <span id="isolation-badge" class="badge badge-muted">隔离检测中</span>
           </div>
           <div id="status-meta" class="topbar-meta mono">正在连接本地守护状态...</div>
         </div>
       </div>
       <div class="topbar-actions">
-        <button id="btn-primary-daemon" class="btn btn-primary" type="button">启动共享 Hub</button>
-        <button id="btn-reload-ide" class="btn" type="button" title="通过 IDE Bridge 原地重载所有已打开的 Antigravity IDE 窗口（无需退出 IDE）">重载 IDE 窗口</button>
-        <button id="btn-stop" class="btn" type="button" disabled>停止</button>
-        <button id="btn-rollback" class="btn btn-danger-ghost" type="button" title="清除 IDE settings.json 中的 serverUrl，恢复原生模式">一键回滚 IDE</button>
-        <button id="btn-refresh" class="btn btn-icon" type="button" title="刷新状态">刷新</button>
+        <button id="btn-primary-daemon" class="btn btn-primary" type="button">启动 Hub</button>
+        <button id="btn-reload-ide" class="btn" type="button" title="通过 IDE Bridge 原地重载所有已打开的 Antigravity IDE 窗口（无需退出 IDE）">重载窗口</button>
+        <button id="btn-stop" class="btn" type="button" disabled title="共享 Hub 当前未运行">停止</button>
+        <button id="btn-rollback" class="btn btn-danger-ghost" type="button" title="清除 IDE settings.json 中的 serverUrl，恢复原生模式">回滚 IDE</button>
+        <button id="btn-refresh" class="btn" type="button" title="刷新状态">刷新</button>
       </div>
     </header>
 
-    <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
+    <div id="toast-bar" class="toast hidden" role="status" aria-live="polite">
+      <span id="toast-text" class="toast-text"></span>
+      <button id="btn-close-toast" class="toast-close" type="button" aria-label="关闭通知">×</button>
+    </div>
+
     <div id="banners" class="banners"></div>
 
     <nav class="tabs" role="tablist">
@@ -46,18 +50,27 @@
     </nav>
 
     <main class="content">
+      <div id="init-error-state" class="init-error hidden" role="alert">
+        <div class="init-error-title">无法连接本地 AGY Hub 服务</div>
+        <div id="init-error-detail" class="init-error-detail mono"></div>
+        <div class="init-error-hint muted">请确认 Antigravity 插件 MCP 进程仍在运行，或点击下方按钮重试。</div>
+        <div class="init-error-actions">
+          <button id="btn-retry-init" class="btn btn-primary" type="button">重试连接</button>
+        </div>
+      </div>
+
       <!-- TAB: OVERVIEW -->
       <section id="panel-overview" class="panel">
         <div class="section-header">
           <div>
             <h2>本机 agy --hub 进程巡检</h2>
-            <p class="muted">共享模式下只应保留 1 个主 Hub 进程；其他窗口残留的旧进程会导致归档与置顶状态互相覆盖。</p>
+            <p class="muted">共享模式下只应保留 1 个主 Hub 进程；游离进程会导致归档与置顶状态互相覆盖。</p>
           </div>
-          <button id="btn-cleanup-all" class="btn btn-warning hidden" type="button">重载窗口并清理游离进程</button>
+          <button id="btn-cleanup-all" class="btn btn-warning hidden" type="button">重载并清理游离</button>
         </div>
 
         <div class="table-wrap">
-          <table class="data-table">
+          <table class="data-table data-table-processes">
             <thead>
               <tr>
                 <th>角色</th>
@@ -79,7 +92,7 @@
         <div class="section-header">
           <div>
             <h2>守护策略与 IDE 联动</h2>
-            <p class="muted">由 macOS launchd 托管（开机自启、崩溃自动拉起），所有端口仅监听 127.0.0.1 回环地址。</p>
+            <p class="muted">由 macOS launchd 托管，所有端口仅监听 127.0.0.1 回环地址。</p>
           </div>
         </div>
 
@@ -91,14 +104,28 @@
             </div>
             <div class="setting-control inline-group">
               <input id="input-port" class="input input-sm mono" type="number" min="1024" max="65535" value="4400" />
-              <button id="btn-save-port" class="btn" type="button">保存端口</button>
+              <button id="btn-save-port" class="btn" type="button">保存</button>
             </div>
           </div>
 
           <div class="setting-row">
             <div class="setting-info">
-              <div class="setting-label">启动时自动接管 Antigravity IDE</div>
-              <div class="setting-desc">自动将干净的本机代理地址（<code class="mono">http://127.0.0.1:端口</code>，不含 <code class="mono">#t=</code>）写入 IDE settings.json 的 <code class="mono">antigravity.serverUrl</code>，兼容聊天、Generate Commit 与行内补全；关闭立即回滚。</div>
+              <div class="setting-label">健康巡检与发现间隔（秒）</div>
+              <div class="setting-desc">范围 5–300 秒；保存后在下次心跳周期热生效。</div>
+            </div>
+            <div class="setting-control inline-group">
+              <input id="input-poll-interval" class="input input-sm mono" type="number" min="5" max="300" value="15" />
+              <button id="btn-save-poll" class="btn" type="button">保存</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">
+                <span>启动时自动接管 Antigravity IDE</span>
+                <span id="badge-drift-takeover" class="badge badge-warn hidden">待对齐</span>
+              </div>
+              <div class="setting-desc">将干净的回环地址（<code class="mono">http://127.0.0.1:端口</code>，不含 <code class="mono">#t=</code>）写入 IDE settings.json；关闭立即回滚。</div>
             </div>
             <div class="setting-control">
               <label class="switch">
@@ -110,8 +137,11 @@
 
           <div class="setting-row">
             <div class="setting-info">
-              <div class="setting-label">窗口会话隔离（每窗口仅显示当前工作区）</div>
-              <div class="setting-desc" id="isolation-desc">保持侧边栏按 Projects 分组并开启 <code class="mono">Current workspace</code> 过滤，3 个窗口各自只看自己仓库的会话且底层共享同步。</div>
+              <div class="setting-label">
+                <span>窗口会话隔离（每窗口仅看当前工作区）</span>
+                <span id="badge-drift-isolation" class="badge badge-warn hidden">待对齐</span>
+              </div>
+              <div class="setting-desc" id="isolation-desc">保持侧边栏按 Projects 分组并开启 <code class="mono">Current workspace</code> 过滤，每个 IDE 窗口各自只看当前仓库会话且底层共享同步。</div>
             </div>
             <div class="setting-control">
               <label class="switch">
@@ -123,8 +153,11 @@
 
           <div class="setting-row">
             <div class="setting-info">
-              <div class="setting-label">空闲时自动纳入新打开的 IDE 目录</div>
-              <div class="setting-desc">检测到新窗口工作区且当前无运行中对话（0 个 RUNNING）时，自动合并目录并平滑重启；有对话运行中时仅提醒，绝不打断任务。</div>
+              <div class="setting-label">
+                <span>空闲时自动纳入新打开的 IDE 目录</span>
+                <span id="badge-drift-autoadopt" class="badge badge-info hidden">等待空闲</span>
+              </div>
+              <div class="setting-desc">检测到新窗口工作区且当前无运行中对话（0 个 RUNNING）时自动合并并平滑重启；有对话运行中时仅提醒。</div>
             </div>
             <div class="setting-control">
               <label class="switch">
@@ -143,30 +176,34 @@
         <div class="section-header">
           <div>
             <h2>已托管工作区目录</h2>
-            <p class="muted">支持任意绝对路径（不限 devops 目录），启动时自动转为 <code class="mono">--add-dir</code> 参数传给共享 Hub。</p>
+            <p class="muted">支持任意绝对路径，启动时自动转为 <code class="mono">--add-dir</code> 参数传给共享 Hub。</p>
           </div>
         </div>
 
         <form id="form-add-dir" class="add-dir-bar">
-          <input id="input-new-dir" class="input mono" type="text" placeholder="输入目录路径，例如 ~/Desktop/projects/demo 或 /Users/..." autocomplete="off" />
-          <button class="btn" type="submit" data-restart="false">仅添加</button>
-          <button class="btn btn-primary" type="submit" data-restart="true">添加并重启生效</button>
+          <input id="input-new-dir" class="input mono" type="text" placeholder="输入目录路径，例如 ~/projects/demo 或 /Users/..." autocomplete="off" />
+          <div class="add-dir-btns">
+            <button class="btn" type="submit" data-restart="false">仅添加</button>
+            <button class="btn btn-primary" type="submit" data-restart="true">添加并重启</button>
+          </div>
         </form>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>目录路径</th>
-                <th>磁盘状态</th>
-                <th>运行状态</th>
-                <th class="col-action">操作</th>
-              </tr>
-            </thead>
-            <tbody id="managed-dirs-tbody">
-              <tr><td colspan="4" class="empty-cell">暂无托管目录</td></tr>
-            </tbody>
-          </table>
+        <div class="dirs-toolbar">
+          <input id="input-dir-search" class="input dir-search-input" type="search" placeholder="搜索仓库名或路径..." autocomplete="off" />
+          <select id="select-dir-filter" class="input input-sm" aria-label="状态筛选">
+            <option value="all">全部状态</option>
+            <option value="missing">异常（不存在）</option>
+            <option value="pending">待重启生效</option>
+          </select>
+          <label class="inline-check">
+            <input id="toggle-dir-group" type="checkbox" checked />
+            <span>按父目录分组</span>
+          </label>
+          <span id="dir-match-summary" class="muted mono dir-match-summary"></span>
+        </div>
+
+        <div id="managed-dirs-container" class="dirs-list-container">
+          <div class="empty-cell">暂无托管目录</div>
         </div>
 
         <div class="divider"></div>
@@ -174,25 +211,13 @@
         <div class="section-header">
           <div>
             <h2>自动发现的 IDE 工作区</h2>
-            <p class="muted">来自当前在跑进程、Antigravity IDE 已打开窗口与近 14 天活跃工作区。</p>
+            <p class="muted">来自当前在跑进程、已打开窗口与近 14 天活跃工作区。</p>
           </div>
           <button id="btn-adopt-all" class="btn btn-primary hidden" type="button">全部纳入并重启</button>
         </div>
 
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>发现路径</th>
-                <th>来源</th>
-                <th>最近活跃</th>
-                <th class="col-action">操作</th>
-              </tr>
-            </thead>
-            <tbody id="discovered-dirs-tbody">
-              <tr><td colspan="4" class="empty-cell">未发现新的未托管目录</td></tr>
-            </tbody>
-          </table>
+        <div id="discovered-dirs-container" class="dirs-list-container">
+          <div class="empty-cell">未发现新的未托管目录</div>
         </div>
       </section>
 
@@ -203,7 +228,7 @@
             <h2>守护与 agy --hub 运行日志</h2>
             <p class="muted">所有 <code class="mono">#t=</code> 与 CSRF Token 已强制脱敏；文件超过 5 MB 自动轮转。</p>
           </div>
-          <div class="inline-group">
+          <div class="inline-group wrap-group">
             <select id="log-filter" class="input input-sm">
               <option value="all">全部级别</option>
               <option value="warn">仅 WARN / ERROR</option>

@@ -8,7 +8,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 function parseArgs(argv) {
   const opts = {
@@ -40,17 +40,6 @@ async function exists(p) {
   }
 }
 
-async function resolveStableNodePath() {
-  const execPath = process.execPath;
-  if (execPath.includes('/opt/homebrew/Cellar/node/') && (await exists('/opt/homebrew/bin/node'))) {
-    return '/opt/homebrew/bin/node';
-  }
-  if (execPath.includes('/usr/local/Cellar/node/') && (await exists('/usr/local/bin/node'))) {
-    return '/usr/local/bin/node';
-  }
-  return execPath;
-}
-
 async function copyDir(src, dst) {
   await fs.mkdir(dst, { recursive: true });
   const entries = await fs.readdir(src, { withFileTypes: true });
@@ -80,6 +69,11 @@ async function main() {
     throw new Error(`Built MCP App HTML not found at ${distAppHtmlPath}. Run "npm run build" first.`);
   }
 
+  const distLaunchdPath = path.join(repoRoot, 'dist', 'core', 'launchd.js');
+  if (!(await exists(distLaunchdPath))) {
+    throw new Error(`Built launchd module not found at ${distLaunchdPath}. Run "npm run build" first.`);
+  }
+  const { resolveStableNodePath } = await import(pathToFileURL(distLaunchdPath).href);
   const nodePath = await resolveStableNodePath();
   const mcpConfig = {
     mcpServers: {

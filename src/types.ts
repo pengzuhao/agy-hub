@@ -40,6 +40,8 @@ export interface DaemonRuntimeState {
   lastError: string | null;
   activeRunningConversations: number | null;
   pendingAutoAdoptDirs: string[];
+  /** Whether the loopback proxy matched and patched main.js for notification isolation (null until first /main.js fetch). */
+  notificationGuardPatched?: boolean | null;
   updatedAt: string;
 }
 
@@ -83,6 +85,12 @@ export interface LaunchdStatus {
   loaded: boolean;
   pid: number | null;
   detail: string | null;
+  /** Active AGY Hub data directory (differs from ~/.agy-hub when AGY_HUB_HOME is set). */
+  dataHomeDir?: string;
+  /** True when AGY_HUB_HOME points to a non-default directory. */
+  isIsolatedHome?: boolean;
+  /** True when AGY_HUB_LAUNCHD_LABEL overrides the default global launchd label. */
+  isCustomLabel?: boolean;
 }
 
 export interface IdeBridgeWindow {
@@ -91,6 +99,8 @@ export interface IdeBridgeWindow {
   dirs: string[];
   hasServerUrl: boolean;
   serverPort: number | null;
+  /** Whether the loopback proxy matched and patched main.js for notification isolation (null until first /main.js fetch). */
+  notificationGuardPatched?: boolean | null;
   updatedAt: string;
 }
 
@@ -130,6 +140,8 @@ export interface HubStatusSnapshot {
   strayProcessCount: number;
   managedDirs: ManagedDirItem[];
   discoveredDirs: DiscoveredWorkspace[];
+  /** Whether the proxy's main.js notification guard patch succeeded (null until observed). */
+  notificationGuardPatched: boolean | null;
   configNeedsRestart: boolean;
 }
 

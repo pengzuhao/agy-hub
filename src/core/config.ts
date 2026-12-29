@@ -6,10 +6,30 @@ import type { AgyHubConfig, DaemonRuntimeState } from '../types.js';
 
 export const LAUNCHD_LABEL = 'com.local.agy-hub';
 
+export function getLaunchdLabel(): string {
+  const override = process.env.AGY_HUB_LAUNCHD_LABEL?.trim();
+  if (override && /^[A-Za-z0-9._-]+$/.test(override)) {
+    return override;
+  }
+  return LAUNCHD_LABEL;
+}
+
+export function isCustomLaunchdLabel(): boolean {
+  return getLaunchdLabel() !== LAUNCHD_LABEL;
+}
+
+export function getDefaultHomeDir(): string {
+  return path.join(os.homedir(), '.agy-hub');
+}
+
 export function getHomeDir(): string {
   return process.env.AGY_HUB_HOME
     ? path.resolve(process.env.AGY_HUB_HOME)
-    : path.join(os.homedir(), '.agy-hub');
+    : getDefaultHomeDir();
+}
+
+export function isIsolatedDataHome(homeDir = getHomeDir()): boolean {
+  return path.resolve(homeDir) !== path.resolve(getDefaultHomeDir());
 }
 
 export function getConfigPath(homeDir = getHomeDir()): string {
@@ -121,6 +141,33 @@ export function validatePort(port: number): number {
     throw new Error(`Invalid port ${port}: must be an integer between 1024 and 65535.`);
   }
   return port;
+}
+
+/**
+ * Strictly parses CLI `-n / --lines` input as a positive integer within 10..1000.
+ * Rejects non-numeric strings, decimals, negative numbers, and out-of-range values.
+ */
+export function parseLogLinesOption(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --lines value "${raw}": must be an integer between 10 and 1000.`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 10 || n > 1000) {
+    throw new Error(`Invalid --lines value "${raw}": must be an integer between 10 and 1000.`);
+  }
+  return n;
+}
+
+export async function probeHealthz(port: number, timeoutMs = 2000): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/healthz`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function loadConfig(homeDir = getHomeDir()): Promise<AgyHubConfig> {
