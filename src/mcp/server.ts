@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { AgyHubController } from '../core/controller.js';
-import { getHomeDir } from '../core/config.js';
+import { getHomeDir, redactSensitive } from '../core/config.js';
 import type { ActionResult, HubStatusSnapshot, LogReadResult } from '../types.js';
 
 export const AGY_HUB_APP_RESOURCE_URI = 'ui://agy-hub/app.html';
@@ -89,7 +89,7 @@ function appResult<T extends object>(text: string, structured: T) {
 }
 
 function errorResult(err: unknown) {
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = redactSensitive(err instanceof Error ? err.message : String(err));
   return {
     isError: true,
     content: [{ type: 'text' as const, text: msg }],

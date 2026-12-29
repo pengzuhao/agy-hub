@@ -47,6 +47,8 @@ let logsFetching = false;
 let bannersExpanded = false;
 let toastTimer: number | null = null;
 let logPollTimer: number | null = null;
+let clearLogsConfirmTimer: number | null = null;
+let clearLogsConfirmArmed = false;
 const expandedProcessPids = new Set<number>();
 let dirSearchQuery = '';
 let dirFilter: DirFilter = 'all';
@@ -78,6 +80,20 @@ function formatDuration(isoTime: string | null | undefined): string {
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m`;
   return `${diffSec}s`;
+}
+
+function isHubRestartable(s: HubStatusSnapshot): boolean {
+  return s.state === 'running' || (s.state === 'degraded' && Boolean(s.runtime?.hubPid));
+}
+
+function getDiscoveredSourcePriority(source: DiscoveredWorkspace['source']): number {
+  if (source === 'running-process') return 0;
+  if (source === 'ide-storage') return 1;
+  return 2;
+}
+
+function isActiveDiscoveredSource(source: DiscoveredWorkspace['source']): boolean {
+  return source === 'running-process' || source === 'ide-storage';
 }
 
 function formatSourceLabel(src: string): string {
@@ -123,17 +139,40 @@ function hideToast() {
   el<HTMLDivElement>('toast-bar').classList.add('hidden');
 }
 
+function resetClearLogsConfirm() {
+  clearLogsConfirmArmed = false;
+  if (clearLogsConfirmTimer !== null) {
+    window.clearTimeout(clearLogsConfirmTimer);
+    clearLogsConfirmTimer = null;
+  }
+  const btn = el<HTMLButtonElement>('btn-clear-logs');
+  btn.textContent = '清空';
+  btn.classList.remove('btn-warning');
+  btn.classList.add('btn-danger-ghost');
+  btn.removeAttribute('data-confirming');
+}
+
 function showInitError(message: string) {
+  currentStatus = null;
+  resetClearLogsConfirm();
+  el<HTMLDivElement>('root').classList.add('is-disconnected');
   el<HTMLDivElement>('init-error-detail').textContent = message;
   el<HTMLDivElement>('init-error-state').classList.remove('hidden');
   el<HTMLSpanElement>('status-badge').textContent = '连接失败';
   el<HTMLSpanElement>('status-badge').className = 'badge badge-err';
+  el<HTMLSpanElement>('ide-badge').textContent = '状态未知';
+  el<HTMLSpanElement>('ide-badge').className = 'badge badge-muted';
+  el<HTMLSpanElement>('isolation-badge').textContent = '未连接';
+  el<HTMLSpanElement>('isolation-badge').className = 'badge badge-muted';
+  el<HTMLSpanElement>('tab-dirs-count').classList.add('hidden');
   el<HTMLDivElement>('status-meta').textContent = '无法读取本地守护状态';
   el<HTMLTableSectionElement>('process-tbody').innerHTML =
     '<tr class="empty-row"><td colspan="6" class="empty-cell">初始化失败，请点击上方「重试连接」。</td></tr>';
+  syncControlDisabledStates(null);
 }
 
 function hideInitError() {
+  el<HTMLDivElement>('root').classList.remove('is-disconnected');
   el<HTMLDivElement>('init-error-state').classList.add('hidden');
 }
 
@@ -162,19 +201,73 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 function syncControlDisabledStates(s: HubStatusSnapshot | null) {
+  const primaryBtn = el<HTMLButtonElement>('btn-primary-daemon');
   const stopBtn = el<HTMLButtonElement>('btn-stop');
   const reloadBtn = el<HTMLButtonElement>('btn-reload-ide');
   const rollbackBtn = el<HTMLButtonElement>('btn-rollback');
+  const savePortBtn = el<HTMLButtonElement>('btn-save-port');
+  const savePollBtn = el<HTMLButtonElement>('btn-save-poll');
+  const adoptAllBtn = el<HTMLButtonElement>('btn-adopt-all');
+  const cleanupAllBtn = el<HTMLButtonElement>('btn-cleanup-all');
+  const clearLogsBtn = el<HTMLButtonElement>('btn-clear-logs');
+  const portInput = el<HTMLInputElement>('input-port');
+  const pollInput = el<HTMLInputElement>('input-poll-interval');
+  const retryBtn = el<HTMLButtonElement>('btn-retry-init');
+  const refreshBtn = el<HTMLButtonElement>('btn-refresh');
+  const addDirControls = document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(
+    '#form-add-dir button, #form-add-dir input'
+  );
+  const toggles = document.querySelectorAll<HTMLInputElement>(
+    '#toggle-takeover, #toggle-isolation, #toggle-autoadopt'
+  );
 
   if (!s) {
+    primaryBtn.disabled = true;
+    primaryBtn.title = '等待连接状态';
     stopBtn.disabled = true;
     stopBtn.title = '等待连接状态';
-    reloadBtn.disabled = busy;
-    rollbackBtn.disabled = busy;
+    reloadBtn.disabled = true;
+    reloadBtn.title = '等待连接状态';
+    rollbackBtn.disabled = true;
+    rollbackBtn.title = '等待连接状态';
+    savePortBtn.disabled = true;
+    savePollBtn.disabled = true;
+    adoptAllBtn.disabled = true;
+    cleanupAllBtn.disabled = true;
+    clearLogsBtn.disabled = true;
+    portInput.disabled = true;
+    pollInput.disabled = true;
+    addDirControls.forEach((ctrl) => {
+      ctrl.disabled = true;
+    });
+    toggles.forEach((inp) => {
+      inp.disabled = true;
+    });
+    retryBtn.disabled = busy;
+    refreshBtn.disabled = busy;
     return;
   }
 
-  const canStop = s.state !== 'stopped' || s.launchd.loaded;
+  primaryBtn.disabled = busy;
+  primaryBtn.title = isHubRestartable(s) ? '重启共享 Hub 守护进程' : '启动共享 Hub 守护进程';
+  savePortBtn.disabled = busy;
+  savePollBtn.disabled = busy;
+  adoptAllBtn.disabled = busy;
+  cleanupAllBtn.disabled = busy;
+  clearLogsBtn.disabled = busy;
+  portInput.disabled = busy;
+  pollInput.disabled = busy;
+  addDirControls.forEach((ctrl) => {
+    ctrl.disabled = busy;
+  });
+  toggles.forEach((inp) => {
+    inp.disabled = busy;
+  });
+  retryBtn.disabled = busy;
+  refreshBtn.disabled = busy;
+
+  const launchdOwned = s.launchd.ownedByCurrentHome !== false;
+  const canStop = s.state !== 'stopped' || (s.launchd.loaded && launchdOwned);
   stopBtn.disabled = busy || !canStop;
   stopBtn.title = canStop
     ? '停止共享 Hub 守护进程并恢复 IDE 默认模式'
@@ -204,7 +297,7 @@ function setBusy(nextBusy: boolean) {
     });
   document
     .querySelectorAll<HTMLInputElement>(
-      '#toggle-takeover, #toggle-isolation, #toggle-autoadopt'
+      '#form-add-dir input, #input-port, #input-poll-interval, #toggle-takeover, #toggle-isolation, #toggle-autoadopt'
     )
     .forEach((inp) => {
       inp.disabled = nextBusy;
@@ -250,6 +343,7 @@ function switchTab(tab: TabName) {
     startLogPolling();
   } else {
     stopLogPolling();
+    resetClearLogsConfirm();
   }
 }
 
@@ -339,12 +433,15 @@ function collectAlerts(s: HubStatusSnapshot): AlertItem[] {
   const activeNewDirs = s.discoveredDirs.filter(
     (d) => d.source === 'ide-storage' || d.source === 'running-process'
   );
+  const historyDirsCount = s.discoveredDirs.length - activeNewDirs.length;
   if (activeNewDirs.length > 0) {
     const preview = activeNewDirs
       .slice(0, 3)
       .map((d) => splitPath(d.path).name)
       .join('、');
     const more = activeNewDirs.length > 3 ? ` 等 ${activeNewDirs.length} 个` : '';
+    const historyNote =
+      historyDirsCount > 0 ? `（另含 ${historyDirsCount} 个近期工作区，共 ${s.discoveredDirs.length} 个发现）` : '';
     const runningNote =
       s.config.autoAdoptOnIdle && (s.runtime?.activeRunningConversations ?? 0) > 0
         ? `（当前有 ${s.runtime?.activeRunningConversations} 个运行中对话，已暂停自动重启）`
@@ -353,12 +450,12 @@ function collectAlerts(s: HubStatusSnapshot): AlertItem[] {
       id: 'active-new-dirs',
       severity: 'info',
       scope: 'dirs',
-      title: `发现 ${activeNewDirs.length} 个新 IDE 目录未纳入`,
-      detail: `${preview}${more}${runningNote}`,
+      title: `发现 ${activeNewDirs.length} 个活跃 IDE 目录未纳入`,
+      detail: `${preview}${more}${historyNote}${runningNote}`,
       action:
         activeTab === 'dirs'
-          ? { label: '全部纳入', dataAction: 'adopt-active-new', primary: true }
-          : { label: '查看目录', dataAction: 'goto-dirs', primary: true },
+          ? { label: '纳入活跃目录', dataAction: 'adopt-active-new', primary: true }
+          : { label: `查看目录 (${s.discoveredDirs.length})`, dataAction: 'goto-dirs', primary: true },
     });
   }
 
@@ -383,9 +480,12 @@ function renderBanners(s: HubStatusSnapshot) {
   const top = visible[0];
   const restCount = visible.length - 1;
   const hasExpandableDetails = restCount > 0 || Boolean(top.command);
+  const effectiveAction = (a: AlertItem) =>
+    activeTab === 'logs' && a.action?.dataAction === 'view-logs' ? undefined : a.action;
 
-  const actionBtnHtml = top.action
-    ? `<button class="btn btn-xs${top.action.primary ? ' btn-primary' : ''}" data-action="${top.action.dataAction}" type="button">${escapeHtml(top.action.label)}</button>`
+  const topAction = effectiveAction(top);
+  const actionBtnHtml = topAction
+    ? `<button class="btn btn-xs${topAction.primary ? ' btn-primary' : ''}" data-action="${topAction.dataAction}" type="button">${escapeHtml(topAction.label)}</button>`
     : '';
 
   const toggleLabel =
@@ -401,28 +501,45 @@ function renderBanners(s: HubStatusSnapshot) {
     ? `<button class="btn btn-xs" data-action="toggle-banners" type="button" aria-expanded="${bannersExpanded}">${toggleLabel}</button>`
     : '';
 
-  const drawerHtml = bannersExpanded
-    ? `<div class="banner-drawer">${visible
-        .map((a) => {
-          const cmdHtml = a.command
-            ? `<div class="copy-cmd-row"><code class="copy-cmd" title="${escapeHtml(a.command)}">${escapeHtml(a.command)}</code><button class="btn btn-xs" data-action="copy-cmd" data-cmd="${escapeHtml(a.command)}" type="button">复制</button></div>`
-            : '';
-          const actHtml = a.action
-            ? `<button class="btn btn-xs${a.action.primary ? ' btn-primary' : ''}" data-action="${a.action.dataAction}" type="button">${escapeHtml(a.action.label)}</button>`
-            : '';
-          return `
-            <div class="banner-item sev-${a.severity}">
-              <div class="banner-item-body">
-                <strong>${escapeHtml(a.title)}</strong>
-                <span class="banner-item-desc">${escapeHtml(a.detail)}</span>
-                ${cmdHtml}
-              </div>
-              ${actHtml ? `<div class="banner-item-actions">${actHtml}</div>` : ''}
+  if (bannersExpanded) {
+    let primaryUsed = false;
+    const drawerHtml = `<div class="banner-drawer">${visible
+      .map((a) => {
+        const act = effectiveAction(a);
+        const usePrimary = Boolean(act?.primary && !primaryUsed);
+        if (usePrimary) primaryUsed = true;
+        const cmdHtml = a.command
+          ? `<div class="copy-cmd-row"><code class="copy-cmd" title="${escapeHtml(a.command)}">${escapeHtml(a.command)}</code><button class="btn btn-xs" data-action="copy-cmd" data-cmd="${escapeHtml(a.command)}" type="button">复制</button></div>`
+          : '';
+        const actHtml = act
+          ? `<button class="btn btn-xs${usePrimary ? ' btn-primary' : ''}" data-action="${act.dataAction}" type="button">${escapeHtml(act.label)}</button>`
+          : '';
+        return `
+          <div class="banner-item sev-${a.severity}">
+            <div class="banner-item-body">
+              <strong>${escapeHtml(a.title)}</strong>
+              <span class="banner-item-desc">${escapeHtml(a.detail)}</span>
+              ${cmdHtml}
             </div>
-          `;
-        })
-        .join('')}</div>`
-    : '';
+            ${actHtml ? `<div class="banner-item-actions">${actHtml}</div>` : ''}
+          </div>
+        `;
+      })
+      .join('')}</div>`;
+    const headerTitle = restCount > 0 ? `共 ${visible.length} 项提醒` : '诊断详情';
+    container.innerHTML = `
+      <div class="banner-summary sev-${top.severity}">
+        <div class="banner-summary-main">
+          <span class="banner-summary-title">${escapeHtml(headerTitle)}</span>
+        </div>
+        <div class="banner-summary-actions">
+          <button class="btn btn-xs" data-action="toggle-banners" type="button" aria-expanded="true">收起 ▴</button>
+        </div>
+      </div>
+      ${drawerHtml}
+    `;
+    return;
+  }
 
   container.innerHTML = `
     <div class="banner-summary sev-${top.severity}">
@@ -434,7 +551,6 @@ function renderBanners(s: HubStatusSnapshot) {
         ${toggleHtml}
       </div>
     </div>
-    ${drawerHtml}
   `;
 }
 
@@ -515,7 +631,11 @@ function renderGroupedDirList<T extends { path: string }>(
   items: T[],
   emptyText: string,
   renderCard: (item: T) => string,
-  forceExpand: boolean
+  forceExpand: boolean,
+  options?: {
+    rankGroup?: (list: T[]) => number;
+    defaultOpen?: (list: T[], idx: number) => boolean;
+  }
 ): string {
   if (items.length === 0) {
     return `<div class="empty-cell">${escapeHtml(emptyText)}</div>`;
@@ -534,10 +654,17 @@ function renderGroupedDirList<T extends { path: string }>(
     else groups.set(key, [item]);
   }
 
-  const sortedEntries = Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  const sortedEntries = Array.from(groups.entries()).sort((a, b) => {
+    if (options?.rankGroup) {
+      const diff = options.rankGroup(a[1]) - options.rankGroup(b[1]);
+      if (diff !== 0) return diff;
+    }
+    return a[0].localeCompare(b[0]);
+  });
   return sortedEntries
     .map(([parent, list], idx) => {
-      const openAttr = forceExpand || idx === 0 ? ' open' : '';
+      const isOpen = forceExpand || (options?.defaultOpen ? options.defaultOpen(list, idx) : idx === 0);
+      const openAttr = isOpen ? ' open' : '';
       return `
         <details class="dir-group"${openAttr}>
           <summary class="dir-group-header" title="${escapeHtml(parent)}">
@@ -606,9 +733,19 @@ function renderDiscoveredDirCard(d: DiscoveredWorkspace): string {
   `;
 }
 
+function getVisibleDiscoveredDirs(s: HubStatusSnapshot): DiscoveredWorkspace[] {
+  const q = dirSearchQuery.trim().toLowerCase();
+  return s.discoveredDirs
+    .filter((d) => {
+      if (!q) return true;
+      return d.path.toLowerCase().includes(q) || splitPath(d.path).name.toLowerCase().includes(q);
+    })
+    .sort((a, b) => getDiscoveredSourcePriority(a.source) - getDiscoveredSourcePriority(b.source));
+}
+
 function renderDirs(s: HubStatusSnapshot) {
   const q = dirSearchQuery.trim().toLowerCase();
-  const isRunning = s.state === 'running';
+  const isRunning = s.state === 'running' || (s.state !== 'stopped' && Boolean(s.runtime?.hubPid));
 
   const filteredManaged = s.managedDirs.filter((d) => {
     if (dirFilter === 'missing' && d.exists) return false;
@@ -617,14 +754,22 @@ function renderDirs(s: HubStatusSnapshot) {
     return d.path.toLowerCase().includes(q) || splitPath(d.path).name.toLowerCase().includes(q);
   });
 
-  const filteredDiscovered = s.discoveredDirs.filter((d) => {
-    if (!q) return true;
-    return d.path.toLowerCase().includes(q) || splitPath(d.path).name.toLowerCase().includes(q);
-  });
+  const filteredDiscovered = getVisibleDiscoveredDirs(s);
+  const activeCount = s.discoveredDirs.filter(
+    (d) => d.source === 'ide-storage' || d.source === 'running-process'
+  ).length;
+  const recentCount = s.discoveredDirs.length - activeCount;
+
+  const discDescEl = el<HTMLParagraphElement>('discovered-dirs-desc');
+  if (s.discoveredDirs.length > 0) {
+    discDescEl.textContent = `共 ${s.discoveredDirs.length} 个未托管目录（${activeCount} 活跃 · ${recentCount} 近 14 天）。`;
+  } else {
+    discDescEl.textContent = '来自当前在跑进程、已打开窗口与近 14 天活跃工作区。';
+  }
 
   const summaryEl = el<HTMLSpanElement>('dir-match-summary');
   if (q || dirFilter !== 'all') {
-    summaryEl.textContent = `命中 ${filteredManaged.length}/${s.managedDirs.length} 托管`;
+    summaryEl.textContent = `命中 ${filteredManaged.length}/${s.managedDirs.length} 托管 · ${filteredDiscovered.length}/${s.discoveredDirs.length} 发现`;
   } else {
     summaryEl.textContent = `${s.managedDirs.length} 托管 · ${s.discoveredDirs.length} 发现`;
   }
@@ -640,14 +785,21 @@ function renderDirs(s: HubStatusSnapshot) {
   );
 
   const adoptAllBtn = el<HTMLButtonElement>('btn-adopt-all');
-  adoptAllBtn.classList.toggle('hidden', s.discoveredDirs.length === 0);
+  adoptAllBtn.classList.toggle('hidden', filteredDiscovered.length === 0);
+  adoptAllBtn.textContent = q
+    ? `纳入筛选结果 (${filteredDiscovered.length}) 并重启`
+    : '全部纳入并重启';
 
   const discContainer = el<HTMLDivElement>('discovered-dirs-container');
   discContainer.innerHTML = renderGroupedDirList(
     filteredDiscovered,
     q ? '无匹配条件的发现目录' : '未发现新的未托管目录',
     renderDiscoveredDirCard,
-    Boolean(q)
+    Boolean(q),
+    {
+      rankGroup: (list) => Math.min(...list.map((d) => getDiscoveredSourcePriority(d.source))),
+      defaultOpen: (list) => list.some((d) => isActiveDiscoveredSource(d.source)),
+    }
   );
 }
 
@@ -690,28 +842,46 @@ function renderStatus(s: HubStatusSnapshot) {
     isoBadge.className = 'badge badge-warn';
   }
 
-  const metaParts: string[] = [];
-  metaParts.push(`127.0.0.1:${s.runtime?.port ?? s.config.port}`);
-  if (s.runtime?.hubPid && s.state === 'running') {
-    metaParts.push(`PID ${s.runtime.hubPid}`);
-    metaParts.push(`${formatDuration(s.runtime.hubStartedAt)}`);
+  const metaItems: Array<{ text: string; warn?: boolean }> = [
+    { text: `127.0.0.1:${s.runtime?.port ?? s.config.port}` },
+  ];
+  if (s.runtime?.hubPid && (s.state === 'running' || s.state === 'degraded')) {
+    metaItems.push({ text: `PID ${s.runtime.hubPid}` });
+    metaItems.push({ text: formatDuration(s.runtime.hubStartedAt) });
   }
-  if (s.currentBinaryVersion) {
-    metaParts.push(`v${s.currentBinaryVersion}`);
+  const runningVer = s.runtime?.agyVersion ?? null;
+  const diskVer = s.currentBinaryVersion ?? null;
+  const displayVer = runningVer ?? diskVer;
+  if (displayVer) {
+    const fmtVer = (v: string) => (v.startsWith('v') ? v : `v${v}`);
+    const hasUpgrade = Boolean(
+      s.binaryUpgradeAvailable && runningVer && diskVer && runningVer !== diskVer
+    );
+    metaItems.push({
+      text: hasUpgrade ? `${fmtVer(runningVer!)} → ${fmtVer(diskVer!)}` : fmtVer(displayVer),
+      warn: hasUpgrade,
+    });
   }
   if (
     s.runtime?.activeRunningConversations !== null &&
     s.runtime?.activeRunningConversations !== undefined
   ) {
-    metaParts.push(`对话 ${s.runtime.activeRunningConversations}`);
+    metaItems.push({ text: `对话 ${s.runtime.activeRunningConversations}` });
   }
-  metaParts.push(
-    s.ideBridge.installed ? `Bridge ${s.ideBridge.connectedWindows.length} 窗` : 'Bridge 未装'
+  metaItems.push(
+    s.ideBridge.installed
+      ? { text: `Bridge ${s.ideBridge.connectedWindows.length} 窗` }
+      : { text: 'Bridge 未装', warn: true }
   );
-  el<HTMLDivElement>('status-meta').textContent = metaParts.join(' · ');
+  el<HTMLDivElement>('status-meta').innerHTML = metaItems
+    .map(
+      (item) =>
+        `<span class="meta-chip${item.warn ? ' meta-chip-warn' : ''}">${escapeHtml(item.text)}</span>`
+    )
+    .join('');
 
   const primaryBtn = el<HTMLButtonElement>('btn-primary-daemon');
-  primaryBtn.textContent = s.state === 'running' ? '重启 Hub' : '启动 Hub';
+  primaryBtn.textContent = isHubRestartable(s) ? '重启 Hub' : '启动 Hub';
 
   syncControlDisabledStates(s);
 
@@ -719,7 +889,9 @@ function renderStatus(s: HubStatusSnapshot) {
   const strayPill = el<HTMLSpanElement>('tab-stray-count');
   strayPill.textContent = String(s.strayProcessCount);
   strayPill.className = s.strayProcessCount > 0 ? 'tab-pill pill-warn' : 'tab-pill hidden';
-  el<HTMLSpanElement>('tab-dirs-count').textContent = String(s.managedDirs.length);
+  const dirsCountPill = el<HTMLSpanElement>('tab-dirs-count');
+  dirsCountPill.textContent = String(s.managedDirs.length);
+  dirsCountPill.classList.remove('hidden');
 
   renderBanners(s);
   renderProcesses(s);
@@ -875,7 +1047,7 @@ function bindEvents() {
   el('btn-refresh').addEventListener('click', () => void refreshStatus(false));
 
   el('btn-primary-daemon').addEventListener('click', () => {
-    const action = currentStatus?.state === 'running' ? 'restart' : 'start';
+    const action = currentStatus && isHubRestartable(currentStatus) ? 'restart' : 'start';
     void runAction(() => callTool('app_control_daemon', { action }));
   });
 
@@ -934,7 +1106,11 @@ function bindEvents() {
 
   el('btn-adopt-all').addEventListener('click', () => {
     if (!currentStatus) return;
-    const paths = currentStatus.discoveredDirs.map((d) => d.path);
+    const paths = getVisibleDiscoveredDirs(currentStatus).map((d) => d.path);
+    if (paths.length === 0) {
+      showToast('当前筛选结果没有可纳入的发现目录', 'info');
+      return;
+    }
     void runAction(() => callTool('app_manage_dirs', { action: 'adopt', paths, restartNow: true }));
   });
 
@@ -994,6 +1170,7 @@ function bindEvents() {
 
   window.addEventListener('pagehide', () => {
     stopLogPolling();
+    resetClearLogsConfirm();
     if (toastTimer !== null) {
       window.clearTimeout(toastTimer);
       toastTimer = null;
@@ -1002,6 +1179,18 @@ function bindEvents() {
 
   el('btn-refresh-logs').addEventListener('click', () => void refreshLogs());
   el('btn-clear-logs').addEventListener('click', () => {
+    if (!currentStatus) return;
+    if (!clearLogsConfirmArmed) {
+      clearLogsConfirmArmed = true;
+      const btn = el<HTMLButtonElement>('btn-clear-logs');
+      btn.textContent = '确认清空？';
+      btn.classList.remove('btn-danger-ghost');
+      btn.classList.add('btn-warning');
+      btn.setAttribute('data-confirming', 'true');
+      clearLogsConfirmTimer = window.setTimeout(resetClearLogsConfirm, 4000);
+      return;
+    }
+    resetClearLogsConfirm();
     void runAction(async () => {
       const res = await callTool('app_clear_logs');
       await refreshLogs();
@@ -1070,6 +1259,7 @@ function bindEvents() {
 
 async function bootstrap() {
   bindEvents();
+  syncControlDisabledStates(null);
 
   app.ontoolresult = (result) => {
     const structured = (result.structuredContent ?? {}) as ToolStructuredResponse;

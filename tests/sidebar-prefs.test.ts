@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getDefaultConfig } from '../src/core/config.js';
 import {
   applyIsolationToStorageBucket,
@@ -60,9 +60,10 @@ describe('sidebar workspace isolation defaults & lossless persistence', () => {
     const settingsPath = path.join(dir, 'settings.json');
     const dbPath = path.join(dir, 'state.vscdb');
 
-    await fs.writeFile(settingsPath, JSON.stringify({ 'editor.minimap.enabled': false }), 'utf8');
+    const originalSettings = JSON.stringify({ 'editor.minimap.enabled': false });
+    await fs.writeFile(settingsPath, originalSettings, 'utf8');
 
-    // Negative path: missing state.vscdb returns explicit error
+    // Negative path: missing state.vscdb returns explicit error and leaves settings.json untouched
     const missing = await applySidebarIsolation({
       enabled: true,
       ideSettingsPath: settingsPath,
@@ -70,6 +71,7 @@ describe('sidebar workspace isolation defaults & lossless persistence', () => {
     });
     expect(missing.ok).toBe(false);
     expect(missing.error).toContain('state.vscdb');
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(originalSettings);
 
     // Create realistic state.vscdb with ItemTable
     execFileSync('python3', [
@@ -229,6 +231,59 @@ conn.close()
       if (tc.initialRow?.otherRootKey) {
         expect(parsedAfter.otherRootKey, tc.name).toBe('keep-me');
       }
+    }
+  });
+
+  it('aborts applySidebarIsolation without touching settings.json or state.vscdb when backup copy fails', async () => {
+    const dir = await makeTempDir();
+    const settingsPath = path.join(dir, 'settings.json');
+    const dbPath = path.join(dir, 'state.vscdb');
+
+    const originalSettings = JSON.stringify({ 'editor.minimap.enabled': false });
+    await fs.writeFile(settingsPath, originalSettings, 'utf8');
+
+    execFileSync('python3', [
+      '-c',
+      `
+import sqlite3, json, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+payload = {
+  "antigravity-storage": {
+    "projectsGroupBy": "none",
+    "projectsFilterBy": '["scheduled","plugins"]'
+  }
+}
+conn.execute("INSERT INTO ItemTable (key, value) VALUES (?, ?)", ("google.google-antigravity", json.dumps(payload)))
+conn.commit()
+conn.close()
+`,
+      dbPath,
+    ]);
+
+    const spy = vi
+      .spyOn(fs, 'copyFile')
+      .mockRejectedValueOnce(new Error('EACCES: copy failed http://127.0.0.1:4400/#t=bakSecret777'));
+    try {
+      const res = await applySidebarIsolation({
+        enabled: true,
+        ideSettingsPath: settingsPath,
+        stateDbPath: dbPath,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('备份 state.vscdb 失败');
+      expect(res.error).not.toContain('bakSecret777');
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(originalSettings);
+
+      const status = await readSidebarIsolationStatus({
+        ideSettingsPath: settingsPath,
+        managedPort: 4400,
+        stateDbPath: dbPath,
+      });
+      expect(status.isolated).toBe(false);
+      expect(status.groupBy).toBe('none');
+    } finally {
+      spy.mockRestore();
     }
   });
 });

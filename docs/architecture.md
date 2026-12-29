@@ -71,7 +71,7 @@ AGY Hub separates its own operational state (`~/.agy-hub/`, overrideable via `AG
 
 ## Security & Trust Boundaries
 
-- **Strict Loopback Enforcement**: `applyIdeServerUrl()` parses the candidate URL and rejects any host other than `127.0.0.1` or `localhost`. Port binding checks and `/healthz` probes target `127.0.0.1` exclusively.
+- **Strict Loopback Enforcement**: `applyIdeServerUrl()` parses the candidate URL and rejects any host other than `127.0.0.1`, `localhost`, or `[::1]`. Port binding checks and `/healthz` probes target `127.0.0.1` exclusively.
 - **In-Memory Token Handling & Redaction**: The supervisor generates a per-run UUID `ANTIGRAVITY_SERVER_CSRF_TOKEN` in memory and intercepts the `#t=...` bootstrap URL directly from the child process stream. `redactSensitive()` scrubs `#t=`, `--csrf_token`, CSRF headers, JSON token keys, and Bearer tokens before any string reaches `agy-hub.log`, `state.json`, CLI output, or MCP tool responses.
 - **Model vs. UI Tool Separation**: LLM-accessible MCP tools (`open_agy_hub`, `hub_status`, `hub_logs`) are strictly read-only. All daemon lifecycle, settings, directory, and process-cleanup mutations require explicit user interaction inside the MCP App UI (`visibility: ['app']`) or direct CLI invocation.
-- **No Shell Interpolation**: External commands (`launchctl`, `ps`, `lsof`, `sqlite3`, `python3`, `antigravity-ide`, `zip`) are invoked via `execFile` / `spawn` argument arrays, and SQLite writes use parameterized SQL queries (`?` placeholders) over stdin.
+- **No Shell Interpolation**: External commands (`launchctl`, `ps`, `lsof`, `sqlite3`, `python3`, `antigravity-ide`, `zip`) are invoked via `execFile` / `spawn` argument arrays, and SQLite writes pass arguments via `argv` (no shell) to parameterized SQL queries (`?` placeholders, see `src/core/sidebar-prefs.ts:154`).

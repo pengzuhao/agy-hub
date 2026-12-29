@@ -1,9 +1,11 @@
 import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import type {
   ActionResult,
   AgyHubConfig,
   DaemonRunState,
   HubStatusSnapshot,
+  LaunchdStatus,
   LogReadResult,
   ManagedDirItem,
 } from '../types.js';
@@ -33,6 +35,7 @@ import { applySidebarIsolation, readSidebarIsolationStatus } from './sidebar-pre
 import {
   getLaunchdStatus,
   installAndStartLaunchAgent,
+  readLaunchAgentEnvVar,
   restartLaunchAgent,
   stopLaunchAgent,
 } from './launchd.js';
@@ -93,17 +96,61 @@ export class AgyHubController {
     this.homeDir = homeDir;
   }
 
+  private async checkLaunchdOwnership(): Promise<{
+    rawLaunchd: LaunchdStatus;
+    isolatedHome: boolean;
+    customLabel: boolean;
+    ownedByCurrentHome: boolean;
+  }> {
+    const rawLaunchd = await getLaunchdStatus();
+    const isolatedHome = isIsolatedDataHome(this.homeDir);
+    const customLabel = isCustomLaunchdLabel();
+    const isolatedWithoutCustomLabel = isolatedHome && !customLabel;
+    const plistHomeDir =
+      isolatedWithoutCustomLabel && rawLaunchd.installed
+        ? await readLaunchAgentEnvVar(rawLaunchd.plistPath, 'AGY_HUB_HOME')
+        : null;
+    const ownedByCurrentHome =
+      !isolatedWithoutCustomLabel ||
+      (plistHomeDir !== null && path.resolve(plistHomeDir) === path.resolve(this.homeDir));
+
+    return { rawLaunchd, isolatedHome, customLabel, ownedByCurrentHome };
+  }
+
+  private async assertLaunchdOwnership(actionName: string): Promise<ActionResult | null> {
+    const { rawLaunchd, isolatedHome, customLabel, ownedByCurrentHome } =
+      await this.checkLaunchdOwnership();
+    if (isolatedHome && !customLabel && rawLaunchd.installed && !ownedByCurrentHome) {
+      return {
+        ok: false,
+        message: redactSensitive(
+          `拒绝执行 ${actionName}：当前 AGY_HUB_HOME（${this.homeDir}）为隔离目录，且全局 LaunchAgent (${rawLaunchd.label}) 的 plist 不归属当前目录。请设置独立的 AGY_HUB_LAUNCHD_LABEL 以避免越权覆写或停止宿主守护进程。`
+        ),
+        status: await this.getStatus(),
+      };
+    }
+    return null;
+  }
+
   async getStatus(): Promise<HubStatusSnapshot> {
-    const [config, runtime, rawLaunchd] = await Promise.all([
+    const [config, runtime, ownership] = await Promise.all([
       loadConfig(this.homeDir),
       loadRuntimeState(this.homeDir),
-      getLaunchdStatus(),
+      this.checkLaunchdOwnership(),
     ]);
+    const {
+      rawLaunchd,
+      isolatedHome,
+      customLabel,
+      ownedByCurrentHome: launchdOwnedByThisHome,
+    } = ownership;
+
     const launchd = {
       ...rawLaunchd,
       dataHomeDir: this.homeDir,
-      isIsolatedHome: isIsolatedDataHome(this.homeDir),
-      isCustomLabel: isCustomLaunchdLabel(),
+      isIsolatedHome: isolatedHome,
+      isCustomLabel: customLabel,
+      ownedByCurrentHome: launchdOwnedByThisHome,
     };
 
     const [binInfo, ide, ideBridge, sidebarIsolation] = await Promise.all([
@@ -143,9 +190,13 @@ export class AgyHubController {
     let state: DaemonRunState = 'stopped';
     if (managedHubAlive && liveHealth) {
       state = 'running';
-    } else if (launchd.loaded && (isProcessAlive(launchd.pid) || isProcessAlive(runtime?.supervisorPid))) {
+    } else if (
+      launchdOwnedByThisHome &&
+      launchd.loaded &&
+      (isProcessAlive(launchd.pid) || isProcessAlive(runtime?.supervisorPid))
+    ) {
       state = runtime?.lastError ? 'degraded' : 'starting';
-    } else if (runtime?.lastError && launchd.loaded) {
+    } else if (launchdOwnedByThisHome && runtime?.lastError && launchd.loaded) {
       state = 'degraded';
     }
 
@@ -190,6 +241,9 @@ export class AgyHubController {
   }
 
   async startHub(): Promise<ActionResult> {
+    const guard = await this.assertLaunchdOwnership('startHub');
+    if (guard) return guard;
+
     let config = await loadConfig(this.homeDir);
 
     // First-time convenience: seed dirs from currently active IDE windows if list is empty
@@ -247,6 +301,9 @@ export class AgyHubController {
   }
 
   async restartHub(): Promise<ActionResult> {
+    const guard = await this.assertLaunchdOwnership('restartHub');
+    if (guard) return guard;
+
     const [config, prevRuntime] = await Promise.all([
       loadConfig(this.homeDir),
       loadRuntimeState(this.homeDir),
@@ -280,6 +337,9 @@ export class AgyHubController {
   }
 
   async stopHub(options: { rollbackIde?: boolean; removePlist?: boolean } = {}): Promise<ActionResult> {
+    const guard = await this.assertLaunchdOwnership('stopHub');
+    if (guard) return guard;
+
     const rollbackIde = options.rollbackIde ?? true;
     const config = await loadConfig(this.homeDir);
     await appendRedactedLog('INFO', 'User requested stopHub via controller', this.homeDir);
@@ -289,19 +349,27 @@ export class AgyHubController {
     if (rollbackIde) {
       const res = await clearIdeServerUrl(config.ideSettingsPath);
       clearedIde = res.changed;
+      if (clearedIde) {
+        await triggerIdeWindowsReload({ reason: 'stop-hub', homeDir: this.homeDir }).catch(() => {});
+      }
     }
 
     const status = await this.getStatus();
     return {
       ok: true,
       message: clearedIde
-        ? '已停止共享 Hub，并自动清除 IDE settings.json 中的 antigravity.serverUrl（已还原默认模式）。'
+        ? '已停止共享 Hub，已清除 IDE settings.json 中的 antigravity.serverUrl 并通知 IDE 窗口重载恢复默认模式。'
         : '已停止共享 Hub 守护进程。',
       status,
     };
   }
 
   async rollbackToIdeDefault(stopDaemon = false): Promise<ActionResult> {
+    if (stopDaemon) {
+      const guard = await this.assertLaunchdOwnership('rollbackToIdeDefault');
+      if (guard) return guard;
+    }
+
     const config = await loadConfig(this.homeDir);
     const updated = await saveConfig({ ...config, takeoverIde: false }, this.homeDir);
     const cleared = await clearIdeServerUrl(updated.ideSettingsPath);
@@ -392,14 +460,26 @@ export class AgyHubController {
     };
     await saveConfig(next, this.homeDir);
 
-    // If user turned off IDE takeover, clear serverUrl immediately
-    if (prev.takeoverIde && !next.takeoverIde) {
+    // If user explicitly turned off IDE takeover, clear any active/drifted serverUrl immediately
+    if (patch.takeoverIde === false) {
       try {
-        await clearIdeServerUrl(next.ideSettingsPath);
+        const res = await clearIdeServerUrl(next.ideSettingsPath);
+        if (res.changed) {
+          await appendRedactedLog(
+            'INFO',
+            'Cleared antigravity.serverUrl after takeoverIde=false and triggered IDE window reload',
+            this.homeDir
+          );
+          await triggerIdeWindowsReload({
+            reason: 'disable-takeover',
+            homeDir: this.homeDir,
+          }).catch(() => {});
+        }
       } catch (err: unknown) {
+        const errMsg = redactSensitive(err instanceof Error ? err.message : String(err));
         return {
           ok: false,
-          message: `配置已保存，但清理 IDE settings.json 失败：${err instanceof Error ? err.message : String(err)}`,
+          message: `配置已保存，但清理 IDE settings.json 失败：${errMsg}`,
           status: await this.getStatus(),
         };
       }

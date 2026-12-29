@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs';
 import type { AgyHubConfig, DaemonRuntimeState } from '../types.js';
 import {
   appendRedactedLog,
+  atomicWriteFile,
   dedupeDirs,
   getHomeDir,
   getLogPath,
@@ -41,8 +42,7 @@ async function rotateLogIfNeeded(homeDir: string): Promise<void> {
       const text = buf.subarray(0, bytesRead).toString('utf8');
       const firstNewline = text.indexOf('\n');
       const trimmed = firstNewline >= 0 ? text.slice(firstNewline + 1) : text;
-      await fs.writeFile(logPath, trimmed, { encoding: 'utf8', mode: 0o600 });
-      await fs.chmod(logPath, 0o600).catch(() => {});
+      await atomicWriteFile(logPath, trimmed, 0o600);
     } finally {
       await fh.close();
     }

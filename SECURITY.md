@@ -7,7 +7,7 @@
 - **Loopback-Only Reverse Proxy, Host/Origin Guard & URL Validation**:
   - `supervisor.ts` binds the internal `agy --hub` process on a private ephemeral `127.0.0.1` port and exposes the configured port (`127.0.0.1:4400`) through `src/daemon/loopback-proxy.ts`.
   - Every HTTP and WebSocket request to the proxy validates `Host` (`127.0.0.1:<port>` / `localhost:<port>` / `[::1]:<port>`) to block DNS rebinding, and validates `Origin` (allowing only same-origin loopback and `vscode-webview://` / `vscode-file://`, rejecting third-party sites and `Origin: null` with `403`).
-  - `applyIdeServerUrl()` writes a clean fragment-free loopback URL (`http://127.0.0.1:<port>`, no `#t=` bootstrap token stored in `settings.json`) and rejects any non-loopback host.
+  - `supervisor.ts` passes a clean fragment-free loopback URL (`http://127.0.0.1:<port>`, no `#t=` bootstrap token stored in `settings.json`) to `applyIdeServerUrl()`, which rejects any non-loopback host, unsupported protocol, or embedded credentials.
 - **In-Memory Token Handling, Scoped CSRF Bridging & Output Redaction**:
   - Per-run `ANTIGRAVITY_SERVER_CSRF_TOKEN` values are generated with `crypto.randomUUID()` and kept strictly in process memory.
   - Because each Antigravity IDE window generates its own per-window CSRF UUID for `LanguageServerService` RPCs (Generate Commit Message, Inline Completion), the loopback proxy bridges non-empty `x-codeium-csrf-token` headers to the shared hub's in-memory token **strictly on `/exa.language_server_pb.LanguageServerService/<Method>` paths** (blocking path traversal and never bridging WebSocket upgrades or high-privilege `ConversationService` / `/auth/mint` endpoints for unknown tokens) only after `Host` and `Origin` checks pass. Requests without a CSRF header are never auto-authenticated.
@@ -20,7 +20,7 @@
   - All state-changing actions (`start`, `restart`, `stop`, `rollback`, settings updates, directory changes, stray process termination) are marked `visibility: ['app']` so they can only be triggered by explicit user clicks in the native MCP App UI or direct CLI commands.
 - **Command & SQL Injection Prevention**:
   - All system tools (`launchctl`, `ps`, `lsof`, `sqlite3`, `python3`, `antigravity-ide`, `zip`) are invoked via `execFile` / `spawn` argument arrays without a shell.
-  - `state.vscdb` updates pass serialized JSON over stdin to a parameterized Python `sqlite3` query (`?` placeholders) with `PRAGMA busy_timeout = 5000` and `BEGIN IMMEDIATE`.
+  - `state.vscdb` updates pass the database path and serialized JSON via `argv` (`execFile` argument array, no shell) to a parameterized Python `sqlite3` query (`?` placeholders, see `src/core/sidebar-prefs.ts:154`) with `PRAGMA busy_timeout = 5000` and `BEGIN IMMEDIATE`.
 - **Guarded Process Termination**:
   - `terminateStrayHubProcesses()` re-verifies every target PID against live `agy --hub` processes (excluding `mic-serve`) and refuses to signal the managed hub PID or any unrelated process.
 

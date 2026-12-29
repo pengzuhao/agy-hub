@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { IdeSettingsStatus } from '../types.js';
-import { atomicWriteFile, maskServerUrl } from './config.js';
+import { atomicWriteFile, maskServerUrl, redactSensitive } from './config.js';
 
 const SERVER_URL_KEY = 'antigravity.serverUrl';
 const GROUP_BY_NONE_KEY = 'antigravity.defaultGroupByNone';
@@ -105,11 +105,20 @@ export function parseJsoncObject(raw: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  return (
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    hostname === '::1'
+  );
+}
+
 function isPointingToPort(urlStr: string, managedPort: number): boolean {
   try {
     const parsed = new URL(urlStr);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const hostOk = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+    const hostOk = isLoopbackHost(parsed.hostname);
     const portNum = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
     return hostOk && portNum === managedPort;
   } catch {
@@ -158,7 +167,7 @@ export async function readIdeSettingsStatus(
     return {
       settingsPath,
       exists: true,
-      parseError: err instanceof Error ? err.message : String(err),
+      parseError: redactSensitive(err instanceof Error ? err.message : String(err)),
       takeoverActive: false,
       serverUrlMasked: null,
       pointsToManagedPort: false,
@@ -171,12 +180,31 @@ async function backupSettingsOnce(settingsPath: string): Promise<void> {
   const backupPath = `${settingsPath}.agy-hub.bak`;
   try {
     await fs.access(backupPath);
-  } catch {
-    try {
-      await fs.copyFile(settingsPath, backupPath);
-    } catch {
-      // ignore if source does not exist yet
+    return;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') {
+      throw new Error(
+        `Cannot verify settings backup ${backupPath}: ${redactSensitive(err instanceof Error ? err.message : String(err))}`
+      );
     }
+  }
+  try {
+    await fs.copyFile(settingsPath, backupPath);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      try {
+        await fs.access(settingsPath);
+      } catch (srcErr: unknown) {
+        if ((srcErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return;
+        }
+      }
+    }
+    throw new Error(
+      `Failed to back up ${settingsPath} to ${backupPath}: ${redactSensitive(err instanceof Error ? err.message : String(err))}`
+    );
   }
 }
 
@@ -203,7 +231,7 @@ export async function applyIdeServerUrl(
   if (parsedUrl.username || parsedUrl.password) {
     throw new Error('Refusing to write serverUrl containing embedded credentials into settings.json.');
   }
-  if (parsedUrl.hostname !== '127.0.0.1' && parsedUrl.hostname !== 'localhost') {
+  if (!isLoopbackHost(parsedUrl.hostname)) {
     throw new Error(
       `Refusing to write non-loopback serverUrl host "${parsedUrl.hostname}" into settings.json.`
     );
@@ -218,7 +246,7 @@ export async function applyIdeServerUrl(
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== 'ENOENT') {
       throw new Error(
-        `Cannot safely update ${settingsPath}: ${err instanceof Error ? err.message : String(err)}`
+        `Cannot safely update ${settingsPath}: ${redactSensitive(err instanceof Error ? err.message : String(err))}`
       );
     }
     await fs.mkdir(path.dirname(settingsPath), { recursive: true });
@@ -244,7 +272,7 @@ export async function applyIdeDefaultGroupByNone(
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== 'ENOENT') {
       throw new Error(
-        `Cannot safely update ${settingsPath}: ${err instanceof Error ? err.message : String(err)}`
+        `Cannot safely update ${settingsPath}: ${redactSensitive(err instanceof Error ? err.message : String(err))}`
       );
     }
     await fs.mkdir(path.dirname(settingsPath), { recursive: true });

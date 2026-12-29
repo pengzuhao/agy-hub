@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getIdeWindowsDir,
   getReloadTriggerPath,
@@ -93,5 +94,165 @@ describe('ide-bridge trigger & live window tracking', () => {
     await expect(fs.access(freshPartial)).resolves.toBeUndefined();
     await expect(fs.access(tmpFile)).resolves.toBeUndefined();
     await expect(fs.access(oldCorrupt)).rejects.toThrow();
+  });
+
+  it('activates ide-bridge extension.js with nonce dedupe, 60s expiry, targetDirs filter, and cleanup', async () => {
+    const home = await makeTempDir();
+    const prevHome = process.env.AGY_HUB_HOME;
+    process.env.AGY_HUB_HOME = home;
+
+    const require = createRequire(import.meta.url);
+    const Module = require('node:module') as {
+      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+    };
+    const origLoad = Module._load;
+
+    const reloadedCalls: string[] = [];
+    const workspaceStore = new Map<string, unknown>();
+    const disposables: Array<{ dispose: () => void }> = [];
+    const mockVscode = {
+      workspace: {
+        workspaceFolders: [{ uri: { scheme: 'file', fsPath: '/tmp/workspace-a' } }],
+        getConfiguration: () => ({
+          get: (key: string) => (key === 'serverUrl' ? 'http://127.0.0.1:4400' : undefined),
+        }),
+        onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
+        onDidChangeConfiguration: () => ({ dispose: () => {} }),
+      },
+      commands: {
+        registerCommand: () => ({ dispose: () => {} }),
+        executeCommand: vi.fn(async (cmd: string) => {
+          reloadedCalls.push(cmd);
+        }),
+      },
+    };
+
+    const extPath = path.resolve('ide-bridge/extension.js');
+    delete require.cache[extPath];
+    Module._load = function (request: string, parent: unknown, isMain: boolean) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const ext = require(extPath) as {
+        activate: (ctx: {
+          workspaceState: {
+            get: (k: string) => unknown;
+            update: (k: string, v: unknown) => Promise<void>;
+          };
+          subscriptions: Array<{ dispose: () => void }>;
+        }) => void;
+      };
+
+      // Pre-seed a stale (>4s) trigger so activation seeds its nonce instead of reloading
+      const stalePreNonce = 'pre-existing-stale-nonce';
+      await fs.writeFile(
+        path.join(home, 'reload-trigger.json'),
+        JSON.stringify({
+          nonce: stalePreNonce,
+          triggeredAt: new Date(Date.now() - 10_000).toISOString(),
+        }),
+        'utf8'
+      );
+
+      ext.activate({
+        workspaceState: {
+          get: (k) => workspaceStore.get(k),
+          update: async (k, v) => {
+            workspaceStore.set(k, v);
+          },
+        },
+        subscriptions: disposables,
+      });
+
+      await new Promise((r) => setTimeout(r, 80));
+
+      // 1. Heartbeat registration written cleanly
+      const winFiles = await fs.readdir(path.join(home, 'ide-windows'));
+      const jsonFiles = winFiles.filter((f) => f.endsWith('.json'));
+      expect(jsonFiles).toHaveLength(1);
+      const reg = JSON.parse(
+        await fs.readFile(path.join(home, 'ide-windows', jsonFiles[0]), 'utf8')
+      ) as { dirs: string[]; hasServerUrl: boolean; serverPort: number };
+      expect(reg.dirs).toEqual(['/tmp/workspace-a']);
+      expect(reg.hasServerUrl).toBe(true);
+      expect(reg.serverPort).toBe(4400);
+
+      // 2. Stale pre-existing nonce was seeded and did NOT trigger reload
+      expect(workspaceStore.get('agyHubBridge.lastProcessedNonce')).toBe(stalePreNonce);
+      expect(reloadedCalls).toHaveLength(0);
+
+      // 3. Expired (>60s) trigger is ignored
+      await fs.writeFile(
+        path.join(home, 'reload-trigger.json'),
+        JSON.stringify({
+          nonce: 'expired-nonce-1',
+          triggeredAt: new Date(Date.now() - 90_000).toISOString(),
+        }),
+        'utf8'
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      expect(reloadedCalls).toHaveLength(0);
+
+      // 4. Fresh trigger with non-matching targetDirs is ignored
+      await fs.writeFile(
+        path.join(home, 'reload-trigger.json'),
+        JSON.stringify({
+          nonce: 'other-dir-nonce',
+          triggeredAt: new Date().toISOString(),
+          targetDirs: ['/tmp/workspace-b'],
+        }),
+        'utf8'
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      expect(reloadedCalls).toHaveLength(0);
+
+      // 5. Fresh matching trigger persists nonce BEFORE reloading and reloads exactly once
+      const freshNonce = 'fresh-match-nonce';
+      await fs.writeFile(
+        path.join(home, 'reload-trigger.json'),
+        JSON.stringify({
+          nonce: freshNonce,
+          triggeredAt: new Date().toISOString(),
+          targetDirs: ['/tmp/workspace-a'],
+        }),
+        'utf8'
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      expect(workspaceStore.get('agyHubBridge.lastProcessedNonce')).toBe(freshNonce);
+      expect(reloadedCalls).toEqual(['workbench.action.reloadWindow']);
+
+      // 6. Rewriting same nonce does NOT loop
+      await fs.writeFile(
+        path.join(home, 'reload-trigger.json'),
+        JSON.stringify({
+          nonce: freshNonce,
+          triggeredAt: new Date().toISOString(),
+        }),
+        'utf8'
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      expect(reloadedCalls).toHaveLength(1);
+
+      // 7. Dispose removes registration file
+      for (const d of disposables) d.dispose();
+      const afterDispose = (await fs.readdir(path.join(home, 'ide-windows'))).filter((f) =>
+        f.endsWith('.json')
+      );
+      expect(afterDispose).toHaveLength(0);
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      for (const d of disposables) {
+        try {
+          d.dispose();
+        } catch {
+          // ignore
+        }
+      }
+      if (prevHome === undefined) delete process.env.AGY_HUB_HOME;
+      else process.env.AGY_HUB_HOME = prevHome;
+    }
   });
 });

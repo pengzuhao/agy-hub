@@ -29,8 +29,8 @@ npm run build
 ### Local CLI & Plugin Testing
 
 ```bash
-# Run CLI against an isolated temporary home directory
-AGY_HUB_HOME=/tmp/agy-hub-dev node dist/cli/index.js status --json
+# Run CLI against an isolated temporary home directory (set AGY_HUB_LAUNCHD_LABEL too to isolate launchd)
+AGY_HUB_HOME=/tmp/agy-hub-dev AGY_HUB_LAUNCHD_LABEL=com.local.agy-hub-dev node dist/cli/index.js status --json
 
 # Preview plugin installation without touching ~/.gemini/config/plugins/agy-hub
 node scripts/install-agy-plugin.mjs --dry-run --json
@@ -55,6 +55,7 @@ agy-hub/
 │   │   ├── process-scanner.ts    # ps/lsof agy --hub process & stale-binary audit
 │   │   └── workspace-scanner.ts  # Running hub, storage.json & workspaceStorage discovery
 │   ├── daemon/
+│   │   ├── loopback-proxy.ts     # Host/Origin-guarded HTTP/WS proxy, CSRF bridge & notification filter
 │   │   └── supervisor.ts         # launchd-hosted agy --hub supervisor & idle auto-adopt
 │   ├── mcp/
 │   │   └── server.ts             # MCP stdio server (read-only model tools + app-only UI tools)

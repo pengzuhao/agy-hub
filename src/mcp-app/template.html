@@ -22,18 +22,13 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <button id="btn-primary-daemon" class="btn btn-primary" type="button">启动 Hub</button>
-        <button id="btn-reload-ide" class="btn" type="button" title="通过 IDE Bridge 原地重载所有已打开的 Antigravity IDE 窗口（无需退出 IDE）">重载窗口</button>
+        <button id="btn-primary-daemon" class="btn btn-primary" type="button" disabled>启动 Hub</button>
+        <button id="btn-reload-ide" class="btn" type="button" disabled title="通过 IDE Bridge 原地重载所有已打开的 Antigravity IDE 窗口（无需退出 IDE）">重载窗口</button>
         <button id="btn-stop" class="btn" type="button" disabled title="共享 Hub 当前未运行">停止</button>
-        <button id="btn-rollback" class="btn btn-danger-ghost" type="button" title="清除 IDE settings.json 中的 serverUrl，恢复原生模式">回滚 IDE</button>
+        <button id="btn-rollback" class="btn btn-danger-ghost" type="button" disabled title="清除 IDE settings.json 中的 serverUrl，恢复原生模式">回滚 IDE</button>
         <button id="btn-refresh" class="btn" type="button" title="刷新状态">刷新</button>
       </div>
     </header>
-
-    <div id="toast-bar" class="toast hidden" role="status" aria-live="polite">
-      <span id="toast-text" class="toast-text"></span>
-      <button id="btn-close-toast" class="toast-close" type="button" aria-label="关闭通知">×</button>
-    </div>
 
     <div id="banners" class="banners"></div>
 
@@ -211,7 +206,7 @@
         <div class="section-header">
           <div>
             <h2>自动发现的 IDE 工作区</h2>
-            <p class="muted">来自当前在跑进程、已打开窗口与近 14 天活跃工作区。</p>
+            <p id="discovered-dirs-desc" class="muted">来自当前在跑进程、已打开窗口与近 14 天活跃工作区。</p>
           </div>
           <button id="btn-adopt-all" class="btn btn-primary hidden" type="button">全部纳入并重启</button>
         </div>
@@ -245,6 +240,11 @@
         <pre id="log-viewer" class="log-viewer mono">加载日志中...</pre>
       </section>
     </main>
+
+    <div id="toast-bar" class="toast hidden" role="status" aria-live="polite">
+      <span id="toast-text" class="toast-text"></span>
+      <button id="btn-close-toast" class="toast-close" type="button" aria-label="关闭通知">×</button>
+    </div>
   </div>
   <!-- __AGY_HUB_JS__ -->
 </body>

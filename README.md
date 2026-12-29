@@ -182,6 +182,7 @@ Configuration lives at `~/.agy-hub/config.json` (mode `0600`):
 | Environment Variable | Purpose | Default |
 | :--- | :--- | :--- |
 | `AGY_HUB_HOME` | Override AGY Hub config, state, trigger, and log directory | `~/.agy-hub` |
+| `AGY_HUB_LAUNCHD_LABEL` | Override macOS `launchd` LaunchAgent label | `com.local.agy-hub` |
 | `AGY_BIN_PATH` | Override path to the official `agy` binary | `~/.gemini/bin/agy` |
 | `AGY_IDE_SETTINGS_PATH` | Override Antigravity IDE `settings.json` path | `~/Library/Application Support/Antigravity IDE/User/settings.json` |
 | `AGY_IDE_USER_DIR` | Override Antigravity IDE `User` data directory | `~/Library/Application Support/Antigravity IDE/User` |

@@ -91,6 +91,8 @@ export interface LaunchdStatus {
   isIsolatedHome?: boolean;
   /** True when AGY_HUB_LAUNCHD_LABEL overrides the default global launchd label. */
   isCustomLabel?: boolean;
+  /** True when the reported launchd service belongs to the active AGY_HUB_HOME. */
+  ownedByCurrentHome?: boolean;
 }
 
 export interface IdeBridgeWindow {

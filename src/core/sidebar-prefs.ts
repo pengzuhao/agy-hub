@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { SidebarIsolationStatus } from '../types.js';
-import { pathExists } from './config.js';
+import { pathExists, redactSensitive } from './config.js';
 import { applyIdeDefaultGroupByNone, readIdeSettingsStatus } from './ide-settings.js';
 import { getIdeUserDir } from './workspace-scanner.js';
 
@@ -249,11 +249,7 @@ export async function applySidebarIsolation(options: {
 }): Promise<{ ok: boolean; error: string | null }> {
   const dbPath = options.stateDbPath ?? getIdeGlobalStateDbPath();
 
-  // 1. Ensure defaultGroupByNone=false in settings.json when enabling isolation
-  if (options.enabled) {
-    await applyIdeDefaultGroupByNone(options.ideSettingsPath, false);
-  }
-
+  // 1. Verify state.vscdb exists before mutating settings.json
   if (!(await pathExists(dbPath))) {
     return {
       ok: false,
@@ -261,19 +257,32 @@ export async function applySidebarIsolation(options: {
     };
   }
 
-  // Backup state.vscdb once before first modification
+  // 2. Backup state.vscdb once before first modification; abort on failure
   const backupPath = `${dbPath}.agy-hub.bak`;
   if (!(await pathExists(backupPath))) {
-    await fs.copyFile(dbPath, backupPath).catch(() => {});
+    try {
+      await fs.copyFile(dbPath, backupPath);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: redactSensitive(
+          `备份 state.vscdb 失败（${backupPath}）：${err instanceof Error ? err.message : String(err)}`
+        ),
+      };
+    }
   }
 
+  // 3. Ensure defaultGroupByNone=false in settings.json when enabling isolation
   try {
+    if (options.enabled) {
+      await applyIdeDefaultGroupByNone(options.ideSettingsPath, false);
+    }
     await updateSidebarIsolationAtomic(dbPath, options.enabled);
     return { ok: true, error: null };
   } catch (err: unknown) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: redactSensitive(err instanceof Error ? err.message : String(err)),
     };
   }
 }

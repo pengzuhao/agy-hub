@@ -1,7 +1,9 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   LAUNCHD_LABEL,
   atomicWriteFile,
@@ -19,11 +21,13 @@ import {
 } from '../src/core/config.js';
 import { AgyHubController } from '../src/core/controller.js';
 import {
+  applyIdeDefaultGroupByNone,
   applyIdeServerUrl,
   clearIdeServerUrl,
   parseJsoncObject,
   readIdeSettingsStatus,
 } from '../src/core/ide-settings.js';
+import { createAgyHubMcpServer } from '../src/mcp/server.js';
 
 const tempDirs: string[] = [];
 
@@ -266,6 +270,10 @@ describe('IDE settings.json takeover and rollback', () => {
     ).rejects.toThrow(/non-loopback/);
 
     await expect(
+      applyIdeServerUrl(settingsPath, 'http://[::2]:4400')
+    ).rejects.toThrow(/non-loopback/);
+
+    await expect(
       applyIdeServerUrl(settingsPath, 'file://localhost/etc/passwd')
     ).rejects.toThrow(/unsupported serverUrl protocol/);
 
@@ -294,5 +302,89 @@ describe('IDE settings.json takeover and rollback', () => {
     const updateRes = await ctrl.updateSettings({ takeoverIde: false });
     expect(updateRes.ok).toBe(false);
     expect(updateRes.message).toContain('清理 IDE settings.json 失败');
+  });
+
+  it('accepts IPv6 loopback http://[::1]:4400 in applyIdeServerUrl and readIdeSettingsStatus', async () => {
+    const dir = await makeTempDir();
+    const settingsPath = path.join(dir, 'settings.json');
+    await fs.writeFile(settingsPath, '{}\n', 'utf8');
+
+    await applyIdeServerUrl(settingsPath, 'http://[::1]:4400');
+
+    const status = await readIdeSettingsStatus(settingsPath, 4400);
+    expect(status.takeoverActive).toBe(true);
+    expect(status.pointsToManagedPort).toBe(true);
+    expect(status.serverUrlMasked).toBe('http://[::1]:4400');
+
+    const otherPortStatus = await readIdeSettingsStatus(settingsPath, 5500);
+    expect(otherPortStatus.pointsToManagedPort).toBe(false);
+
+    const saved = JSON.parse(await fs.readFile(settingsPath, 'utf8')) as Record<string, unknown>;
+    expect(saved['antigravity.serverUrl']).toBe('http://[::1]:4400');
+  });
+
+  it('aborts settings.json writes when creating .agy-hub.bak fails', async () => {
+    const dir = await makeTempDir();
+    const settingsPath = path.join(dir, 'settings.json');
+    const original = JSON.stringify({ 'antigravity.serverUrl': 'http://127.0.0.1:4400' });
+    await fs.writeFile(settingsPath, original, 'utf8');
+
+    const spy = vi.spyOn(fs, 'copyFile').mockRejectedValue(new Error('ENOSPC: disk full'));
+    try {
+      await expect(applyIdeServerUrl(settingsPath, 'http://127.0.0.1:4401')).rejects.toThrow(
+        /Failed to back up/
+      );
+      await expect(applyIdeDefaultGroupByNone(settingsPath, false)).rejects.toThrow(
+        /Failed to back up/
+      );
+      await expect(clearIdeServerUrl(settingsPath)).rejects.toThrow(/Failed to back up/);
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(original);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('redacts sensitive #t= tokens in malformed JSONC parseError, updateSettings error, and MCP errorResult', async () => {
+    const dir = await makeTempDir();
+    const settingsPath = path.join(dir, 'settings.json');
+    const brokenWithToken = '#t=settingsSecret123 { broken';
+    await fs.writeFile(settingsPath, brokenWithToken, 'utf8');
+
+    const status = await readIdeSettingsStatus(settingsPath, 4400);
+    expect(status.parseError).toBeTruthy();
+    expect(status.parseError).not.toContain('settingsSecret123');
+    expect(status.parseError).toContain('<REDACTED>');
+
+    const home = await makeTempDir();
+    const cfg = getDefaultConfig();
+    cfg.ideSettingsPath = settingsPath;
+    cfg.takeoverIde = true;
+    await saveConfig(cfg, home);
+    const ctrl = new AgyHubController(home);
+    const updateRes = await ctrl.updateSettings({ takeoverIde: false });
+    expect(updateRes.ok).toBe(false);
+    expect(updateRes.message).toContain('清理 IDE settings.json 失败');
+    expect(updateRes.message).not.toContain('settingsSecret123');
+    expect(updateRes.message).toContain('<REDACTED>');
+
+    // Verify MCP server errorResult redacts tokens end-to-end
+    const server = createAgyHubMcpServer(home);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '0.0.1' });
+    const spy = vi
+      .spyOn(AgyHubController.prototype, 'getStatus')
+      .mockRejectedValueOnce(new Error('boom http://127.0.0.1:4400/#t=mcpSecret999'));
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const callRes = await client.callTool({ name: 'hub_status', arguments: {} });
+      expect(callRes.isError).toBe(true);
+      const serialized = JSON.stringify(callRes);
+      expect(serialized).not.toContain('mcpSecret999');
+      expect(serialized).toContain('#t=<REDACTED>');
+    } finally {
+      spy.mockRestore();
+      await client.close();
+      await server.close();
+    }
   });
 });

@@ -182,6 +182,7 @@ agy-hub rollback --stop
 | 环境变量 | 用途 | 默认值 |
 | :--- | :--- | :--- |
 | `AGY_HUB_HOME` | 自定义配置、状态、触发文件与日志根目录 | `~/.agy-hub` |
+| `AGY_HUB_LAUNCHD_LABEL` | 自定义 macOS `launchd` LaunchAgent 标签 | `com.local.agy-hub` |
 | `AGY_BIN_PATH` | 自定义官方 `agy` 二进制路径 | `~/.gemini/bin/agy` |
 | `AGY_IDE_SETTINGS_PATH` | 自定义 Antigravity IDE `settings.json` 路径 | `~/Library/Application Support/Antigravity IDE/User/settings.json` |
 | `AGY_IDE_USER_DIR` | 自定义 Antigravity IDE `User` 数据目录 | `~/Library/Application Support/Antigravity IDE/User` |

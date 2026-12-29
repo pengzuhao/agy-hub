@@ -43,6 +43,38 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function unescapeXml(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+export async function readLaunchAgentEnvVar(
+  plistPath: string,
+  key: string
+): Promise<string | null> {
+  try {
+    const xml = await fs.readFile(plistPath, 'utf8');
+    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = xml.match(new RegExp(`<key>${escapedKey}</key>\\s*<string>([^<]*)</string>`));
+    return match ? unescapeXml(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+const PASSTHROUGH_PLIST_ENV_KEYS = [
+  'AGY_BIN_PATH',
+  'AGY_IDE_SETTINGS_PATH',
+  'AGY_IDE_USER_DIR',
+  'AGY_IDE_STATE_DB_PATH',
+  'AGY_IDE_CLI_PATH',
+  'AGY_IDE_EXTENSIONS_DIR',
+] as const;
+
 export function renderLaunchAgentPlist(params: {
   label: string;
   nodePath: string;
@@ -60,6 +92,20 @@ export function renderLaunchAgentPlist(params: {
     path.join(os.homedir(), '.gemini', 'bin'),
   ].join(':');
 
+  const envEntries: Array<[string, string]> = [
+    ['PATH', pathEnv],
+    ['AGY_HUB_HOME', params.homeDir],
+  ];
+  for (const key of PASSTHROUGH_PLIST_ENV_KEYS) {
+    const val = process.env[key]?.trim();
+    if (val) {
+      envEntries.push([key, val]);
+    }
+  }
+  const envXml = envEntries
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join('\n');
+
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -74,10 +120,7 @@ export function renderLaunchAgentPlist(params: {
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key>
-    <string>${escapeXml(pathEnv)}</string>
-    <key>AGY_HUB_HOME</key>
-    <string>${escapeXml(params.homeDir)}</string>
+${envXml}
   </dict>
   <key>RunAtLoad</key>
   <true/>
