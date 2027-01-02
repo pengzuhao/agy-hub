@@ -161,6 +161,31 @@
               </label>
             </div>
           </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">空闲内存自愈与 MCP 泄漏巡检</div>
+              <div class="setting-desc">每 60s 采样进程树真实 footprint；仅在 0 个运行中对话且无后台任务时平滑回收（绝不误杀）。</div>
+            </div>
+            <div class="setting-control inline-group">
+              <label class="switch">
+                <input id="toggle-memguard" type="checkbox" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label">内存回收阈值（Hub 整树 / 单 MCP，MB）</div>
+              <div class="setting-desc">连续两次超限且满足空闲守卫后触发回收，保存后下次心跳热生效。</div>
+            </div>
+            <div class="setting-control inline-group">
+              <input id="input-max-hub-mb" class="input input-sm mono" type="number" min="512" max="32768" value="3072" title="Hub 进程树阈值 (MB)" />
+              <input id="input-max-mcp-mb" class="input input-sm mono" type="number" min="128" max="16384" value="1024" title="单个 MCP 子进程阈值 (MB)" />
+              <button id="btn-save-memlimits" class="btn" type="button">保存</button>
+            </div>
+          </div>
         </div>
 
         <div class="kv-strip mono" id="system-kv"></div>

@@ -72,6 +72,11 @@ function summarizeStatus(s: HubStatusSnapshot): string {
     `Managed dirs: ${s.managedDirs.length}, Discovered new dirs: ${s.discoveredDirs.length}`,
     `Processes: ${s.processes.length} total (${s.strayProcessCount} stray)`,
   ];
+  if (s.runtime?.memory) {
+    lines.push(
+      `Memory tree: ${s.runtime.memory.treeTotalFootprintMb} MB (hub ${s.runtime.memory.hubFootprintMb} MB, mcp ${s.runtime.memory.mcpTotalFootprintMb} MB)`
+    );
+  }
   if (s.binaryUpgradeAvailable) {
     lines.push('Notice: A newer agy binary is installed; restart Hub to upgrade.');
   }
@@ -263,10 +268,12 @@ export function createAgyHubMcpServer(homeDir = getHomeDir()): McpServer {
           'reload_windows',
           'install_bridge',
           'apply_isolation',
+          'recycle_mcp',
         ]),
         rollbackIde: z.boolean().optional(),
         stopDaemon: z.boolean().optional(),
         enabled: z.boolean().optional(),
+        pid: z.number().int().positive().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -295,6 +302,9 @@ export function createAgyHubMcpServer(homeDir = getHomeDir()): McpServer {
           case 'apply_isolation':
             res = await controller.setWorkspaceIsolation(args.enabled ?? true);
             break;
+          case 'recycle_mcp':
+            res = await controller.recycleMcpChild(args.pid ?? 0);
+            break;
         }
         return appResult(res.message, res);
       } catch (err) {
@@ -307,13 +317,18 @@ export function createAgyHubMcpServer(homeDir = getHomeDir()): McpServer {
     'app_update_settings',
     {
       title: 'Update Hub Settings',
-      description: 'Update port, takeoverIde, autoAdoptOnIdle, isolateByWorkspace, or pollIntervalSec.',
+      description:
+        'Update port, takeoverIde, autoAdoptOnIdle, isolateByWorkspace, pollIntervalSec, or memory guard thresholds.',
       inputSchema: {
         port: z.number().int().min(1024).max(65535).optional(),
         takeoverIde: z.boolean().optional(),
         autoAdoptOnIdle: z.boolean().optional(),
         isolateByWorkspace: z.boolean().optional(),
         pollIntervalSec: z.number().int().min(5).max(300).optional(),
+        memoryGuardEnabled: z.boolean().optional(),
+        maxHubMemoryMb: z.number().int().min(512).max(32768).optional(),
+        maxMcpChildMemoryMb: z.number().int().min(128).max(16384).optional(),
+        memoryRecycleCooldownMin: z.number().int().min(5).max(1440).optional(),
       },
       _meta: APP_ONLY_META,
     },

@@ -45,7 +45,15 @@ import {
   scanAgyHubProcesses,
   terminateStrayHubProcesses,
 } from './process-scanner.js';
+import { sampleHubMemoryTree, terminateMcpChildProcess } from './memory-guard.js';
+import {
+  restoreMcpMuxConfigs,
+  syncMcpMuxConfigs,
+  type MuxRestoreResult,
+  type MuxSyncResult,
+} from './mcp-mux-sync.js';
 import { discoverIdeWorkspaces } from './workspace-scanner.js';
+import type { HubMemorySnapshot } from '../types.js';
 
 async function waitForHubReady(
   port: number,
@@ -444,6 +452,10 @@ export class AgyHubController {
     autoAdoptOnIdle?: boolean;
     isolateByWorkspace?: boolean;
     pollIntervalSec?: number;
+    memoryGuardEnabled?: boolean;
+    maxHubMemoryMb?: number;
+    maxMcpChildMemoryMb?: number;
+    memoryRecycleCooldownMin?: number;
   }): Promise<ActionResult> {
     const prev = await loadConfig(this.homeDir);
     const next: AgyHubConfig = {
@@ -456,6 +468,28 @@ export class AgyHubController {
         : {}),
       ...(patch.pollIntervalSec !== undefined
         ? { pollIntervalSec: Math.max(5, Math.min(300, Math.round(patch.pollIntervalSec))) }
+        : {}),
+      ...(patch.memoryGuardEnabled !== undefined
+        ? { memoryGuardEnabled: patch.memoryGuardEnabled }
+        : {}),
+      ...(patch.maxHubMemoryMb !== undefined
+        ? { maxHubMemoryMb: Math.max(512, Math.min(32768, Math.round(patch.maxHubMemoryMb))) }
+        : {}),
+      ...(patch.maxMcpChildMemoryMb !== undefined
+        ? {
+            maxMcpChildMemoryMb: Math.max(
+              128,
+              Math.min(16384, Math.round(patch.maxMcpChildMemoryMb))
+            ),
+          }
+        : {}),
+      ...(patch.memoryRecycleCooldownMin !== undefined
+        ? {
+            memoryRecycleCooldownMin: Math.max(
+              5,
+              Math.min(1440, Math.round(patch.memoryRecycleCooldownMin))
+            ),
+          }
         : {}),
     };
     await saveConfig(next, this.homeDir);
@@ -494,12 +528,17 @@ export class AgyHubController {
       status.state === 'running' &&
       (prev.port !== next.port || (!prev.takeoverIde && next.takeoverIde));
     const pollChanged = prev.pollIntervalSec !== next.pollIntervalSec;
+    const memChanged =
+      prev.memoryGuardEnabled !== next.memoryGuardEnabled ||
+      prev.maxHubMemoryMb !== next.maxHubMemoryMb ||
+      prev.maxMcpChildMemoryMb !== next.maxMcpChildMemoryMb ||
+      prev.memoryRecycleCooldownMin !== next.memoryRecycleCooldownMin;
 
     let msg = '配置已保存。';
     if (needRestart) {
       msg = '配置已保存。点击「重启 Hub」使新端口/接管配置生效。';
-    } else if (pollChanged && status.state === 'running') {
-      msg = `配置已保存，轮询间隔已设为 ${next.pollIntervalSec}s（将在下次心跳自动热生效）。`;
+    } else if ((pollChanged || memChanged) && status.state === 'running') {
+      msg = '配置已保存（将在下次心跳自动热生效）。';
     }
 
     return {
@@ -764,6 +803,68 @@ export class AgyHubController {
       }
       throw err;
     }
+  }
+
+  async inspectMemory(): Promise<{
+    hubPid: number | null;
+    snapshot: HubMemorySnapshot | null;
+  }> {
+    const runtime = await loadRuntimeState(this.homeDir);
+    const hubPid = runtime?.hubPid && isProcessAlive(runtime.hubPid) ? runtime.hubPid : null;
+    if (!hubPid) {
+      return { hubPid: null, snapshot: null };
+    }
+    const snapshot = await sampleHubMemoryTree(hubPid);
+    return { hubPid, snapshot };
+  }
+
+  async recycleMcpChild(targetPid: number): Promise<ActionResult> {
+    const runtime = await loadRuntimeState(this.homeDir);
+    const hubPid = runtime?.hubPid && isProcessAlive(runtime.hubPid) ? runtime.hubPid : null;
+    if (!hubPid) {
+      return {
+        ok: false,
+        message: '共享 Hub 当前未运行，无法回收 MCP 子进程。',
+        status: await this.getStatus(),
+      };
+    }
+    const res = await terminateMcpChildProcess(hubPid, targetPid);
+    await appendRedactedLog(
+      res.ok ? 'INFO' : 'WARN',
+      `User requested recycleMcpChild(pid=${targetPid}): ${res.message}`,
+      this.homeDir
+    );
+    if (res.ok) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    return {
+      ok: res.ok,
+      message: res.message,
+      status: await this.getStatus(),
+    };
+  }
+
+  async syncMcpMux(options: {
+    geminiConfigDir?: string;
+    dryRun?: boolean;
+    includeAll?: boolean;
+  } = {}): Promise<MuxSyncResult> {
+    return syncMcpMuxConfigs({
+      homeDir: this.homeDir,
+      geminiConfigDir: options.geminiConfigDir,
+      dryRun: options.dryRun,
+      includeAll: options.includeAll,
+    });
+  }
+
+  async restoreMcpMux(options: {
+    geminiConfigDir?: string;
+    dryRun?: boolean;
+  } = {}): Promise<MuxRestoreResult> {
+    return restoreMcpMuxConfigs({
+      geminiConfigDir: options.geminiConfigDir,
+      dryRun: options.dryRun,
+    });
   }
 
   async clearLogs(): Promise<ActionResult> {

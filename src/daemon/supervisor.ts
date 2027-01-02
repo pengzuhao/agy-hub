@@ -17,6 +17,11 @@ import {
 } from '../core/config.js';
 import { applyIdeServerUrl, clearIdeServerUrl } from '../core/ide-settings.js';
 import { readLiveIdeBridgeWindows, triggerIdeWindowsReload } from '../core/ide-bridge.js';
+import {
+  evaluateMemoryGuardDecision,
+  sampleHubMemoryTree,
+  terminateMcpChildProcess,
+} from '../core/memory-guard.js';
 import { getBinaryInfo, scanAgyHubProcesses } from '../core/process-scanner.js';
 import { discoverIdeWorkspaces } from '../core/workspace-scanner.js';
 import {
@@ -24,6 +29,7 @@ import {
   startLoopbackProxy,
   type LoopbackProxyHandle,
 } from './loopback-proxy.js';
+import { McpMuxManager } from './mcp-mux.js';
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const KEEP_LOG_BYTES = 1 * 1024 * 1024;
@@ -125,6 +131,11 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   const internalHubPort = await allocateFreeLoopbackPort(config.port);
   let liveIsolateByWorkspace = config.isolateByWorkspace;
   let activePollIntervalSec = config.pollIntervalSec;
+  const mcpMux = new McpMuxManager(homeDir, config.sharedMcpServers, {
+    onLog: (level, msg) => {
+      void appendRedactedLog(level, msg, homeDir);
+    },
+  });
   const stateRef: { current: DaemonRuntimeState } = {
     current: {
       supervisorPid: process.pid,
@@ -143,6 +154,10 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
       activeRunningConversations: null,
       pendingAutoAdoptDirs: [],
       notificationGuardPatched: null,
+      memory: null,
+      lastMemoryRecycleAt: null,
+      lastMemoryRecycleReason: null,
+      sharedMcp: mcpMux.getStatuses(),
       updatedAt: startedAt,
     },
   };
@@ -158,6 +173,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
         const windows = await readLiveIdeBridgeWindows(homeDir);
         return windows.flatMap((w) => w.dirs);
       },
+      handleMcpMuxRequest: (req, res, serverId) => mcpMux.handleHttpRequest(req, res, serverId),
       onMainJsPatchStatus: ({ patched, url }) => {
         stateRef.current.notificationGuardPatched = patched;
         stateRef.current.updatedAt = new Date().toISOString();
@@ -253,6 +269,10 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
   let restartingForAdopt = false;
   let pollInFlight = false;
   let prevTakeoverIde = config.takeoverIde;
+  let lastMemorySampleMs = 0;
+  let consecutiveMcpBreaches = 0;
+  let consecutiveHubBreaches = 0;
+  const MEMORY_SAMPLE_INTERVAL_MS = 60_000;
   let stdoutBuf = '';
   let stderrBuf = '';
   let outputQueue: Promise<void> = Promise.resolve();
@@ -378,6 +398,7 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
     clearTimers();
     shutdownPromise = (async () => {
       await appendRedactedLog('INFO', `Stopping agy --hub and loopback proxy (${reason})`, homeDir);
+      await mcpMux.closeAll().catch(() => {});
       await proxy.close().catch(() => {});
       if (child.pid && child.exitCode === null) {
         try {
@@ -440,11 +461,12 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
           csrfToken
         );
 
-        // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace / pollIntervalSec toggles
+        // Re-read config live to honor autoAdoptOnIdle / takeoverIde / isolateByWorkspace / pollIntervalSec / memoryGuard / sharedMcpServers toggles
         let liveConfig: AgyHubConfig = config;
         try {
           liveConfig = await loadConfig(homeDir);
           liveIsolateByWorkspace = liveConfig.isolateByWorkspace;
+          mcpMux.reloadServers(liveConfig.sharedMcpServers);
           if (liveConfig.pollIntervalSec !== activePollIntervalSec) {
             activePollIntervalSec = liveConfig.pollIntervalSec;
             if (pollTimer) {
@@ -461,6 +483,9 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
         } catch {
           // keep startup config on transient error
         }
+
+        await mcpMux.sweepIdleUpstreams().catch(() => {});
+        state.sharedMcp = mcpMux.getStatuses();
 
         // Only clear IDE serverUrl when takeoverIde transitions from true -> false,
         // avoiding redundant 15s disk reads and preserving manual custom URLs when takeover is off.
@@ -506,6 +531,79 @@ export async function runSupervisor(homeDir = getHomeDir()): Promise<void> {
           }
         } else {
           state.pendingAutoAdoptDirs = [];
+        }
+
+        // Memory tree sampling & idle-only self-healing (every 60s + first healthy tick,
+        // run after autoAdoptOnIdle so idle workspace restarts are never delayed by footprint)
+        const nowMs = Date.now();
+        if (
+          state.hubPid &&
+          !restartingForAdopt &&
+          (lastMemorySampleMs === 0 || nowMs - lastMemorySampleMs >= MEMORY_SAMPLE_INTERVAL_MS)
+        ) {
+          lastMemorySampleMs = nowMs;
+          try {
+            const memSnap = await sampleHubMemoryTree(state.hubPid);
+            if (memSnap) {
+              const mcpOver = memSnap.heavyMcpChildren.some(
+                (c) => c.footprintMb >= liveConfig.maxMcpChildMemoryMb
+              );
+              const hubOver = memSnap.treeTotalFootprintMb >= liveConfig.maxHubMemoryMb;
+              consecutiveMcpBreaches = mcpOver ? consecutiveMcpBreaches + 1 : 0;
+              consecutiveHubBreaches = hubOver ? consecutiveHubBreaches + 1 : 0;
+
+              const decision = evaluateMemoryGuardDecision({
+                snapshot: memSnap,
+                memoryGuardEnabled: liveConfig.memoryGuardEnabled,
+                maxHubMemoryMb: liveConfig.maxHubMemoryMb,
+                maxMcpChildMemoryMb: liveConfig.maxMcpChildMemoryMb,
+                memoryRecycleCooldownMin: liveConfig.memoryRecycleCooldownMin,
+                activeRunningConversations: state.activeRunningConversations,
+                lastRecycleAt: state.lastMemoryRecycleAt ?? null,
+                consecutiveMcpBreaches,
+                consecutiveHubBreaches,
+                nowMs,
+              });
+
+              memSnap.pendingRecycleReason = decision.action === 'defer' ? decision.reason : null;
+              state.memory = memSnap;
+
+              if (decision.action === 'recycle-mcp' && decision.targetPid) {
+                const res = await terminateMcpChildProcess(state.hubPid, decision.targetPid);
+                await appendRedactedLog(
+                  res.ok ? 'WARN' : 'ERROR',
+                  `[memory-guard] ${decision.reason ?? ''} -> ${res.message}`,
+                  homeDir
+                );
+                if (res.ok) {
+                  state.lastMemoryRecycleAt = new Date().toISOString();
+                  state.lastMemoryRecycleReason = decision.reason ?? res.message;
+                  consecutiveMcpBreaches = 0;
+                }
+              } else if (decision.action === 'restart-hub') {
+                restartingForAdopt = true;
+                state.lastMemoryRecycleAt = new Date().toISOString();
+                state.lastMemoryRecycleReason = decision.reason ?? 'idle hub memory recycle';
+                consecutiveHubBreaches = 0;
+                consecutiveMcpBreaches = 0;
+                state.updatedAt = state.lastMemoryRecycleAt;
+                await saveRuntimeState(state, homeDir);
+                await appendRedactedLog(
+                  'WARN',
+                  `[memory-guard] ${state.lastMemoryRecycleReason}; restarting daemon via launchd`,
+                  homeDir
+                );
+                await stopChildGracefully('memory-guard idle recycle');
+                process.exit(0);
+              }
+            }
+          } catch (err: unknown) {
+            await appendRedactedLog(
+              'WARN',
+              `[memory-guard] sample error: ${err instanceof Error ? err.message : String(err)}`,
+              homeDir
+            );
+          }
         }
       }
 

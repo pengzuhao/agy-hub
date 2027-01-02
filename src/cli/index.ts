@@ -63,6 +63,20 @@ program
           ? 'NOT MATCHED (warning)'
           : 'pending';
     console.log(`Guard Patch: ${patchText}`);
+    if (s.runtime?.memory) {
+      const m = s.runtime.memory;
+      console.log(
+        `Memory:      tree ${m.treeTotalFootprintMb} MB (hub ${m.hubFootprintMb} MB, mcp ${m.mcpTotalFootprintMb} MB, method=${m.method})`
+      );
+    } else {
+      console.log(
+        `Memory:      pending (guard=${s.config.memoryGuardEnabled ? 'on' : 'off'}, hubLimit=${s.config.maxHubMemoryMb}MB, mcpLimit=${s.config.maxMcpChildMemoryMb}MB)`
+      );
+    }
+    const muxList = s.runtime?.sharedMcp ?? [];
+    console.log(
+      `Shared MCP:  ${s.config.sharedMcpServers.length} configured, ${muxList.filter((x) => x.running).length} active endpoint(s)`
+    );
     console.log(`Processes:   ${s.processes.length} total, ${s.strayProcessCount} stray`);
     console.log(`Managed:     ${s.managedDirs.length} dir(s)`);
     console.log(`Discovered:  ${s.discoveredDirs.length} new dir(s)`);
@@ -178,6 +192,160 @@ program
     const res = await ctrl.setWorkspaceIsolation(mode === 'on');
     console.log(res.message);
     if (!res.ok) process.exit(1);
+  });
+
+program
+  .command('memory')
+  .description('Inspect real memory footprint of the managed agy --hub process tree')
+  .option('--json', 'Output raw JSON snapshot')
+  .action(async (opts: { json?: boolean }) => {
+    const ctrl = new AgyHubController();
+    const { hubPid, snapshot } = await ctrl.inspectMemory();
+    if (opts.json) {
+      console.log(JSON.stringify({ hubPid, snapshot }, null, 2));
+      return;
+    }
+    if (!hubPid || !snapshot) {
+      console.log('No running managed agy --hub process found.');
+      return;
+    }
+    console.log(
+      `Hub PID ${hubPid} (method=${snapshot.method}, sampled=${snapshot.sampledAt})`
+    );
+    console.log(
+      `  Tree Total: ${snapshot.treeTotalFootprintMb} MB | Hub Root: ${snapshot.hubFootprintMb} MB | MCP Children: ${snapshot.mcpTotalFootprintMb} MB`
+    );
+    if (snapshot.heavyMcpChildren.length > 0) {
+      console.log('  MCP Children:');
+      for (const c of snapshot.heavyMcpChildren) {
+        console.log(
+          `    PID ${c.pid}\t${c.footprintMb} MB (rss ${c.rssMb} MB)\t${c.name}`
+        );
+      }
+    } else {
+      console.log('  MCP Children: (none)');
+    }
+    if (snapshot.activeNonMcpWorkloads.length > 0) {
+      console.log('  Active Non-MCP Workloads (protected from auto-restart):');
+      for (const w of snapshot.activeNonMcpWorkloads) {
+        console.log(
+          `    PID ${w.pid}\t${w.footprintMb} MB\t${w.name}\t${w.command.slice(0, 100)}`
+        );
+      }
+    } else {
+      console.log('  Active Non-MCP Workloads: (none)');
+    }
+  });
+
+program
+  .command('recycle-mcp <pid>')
+  .description('Safely send SIGTERM to a verified MCP child process under the managed hub')
+  .action(async (pidRaw: string) => {
+    if (!/^\d+$/.test(pidRaw.trim())) {
+      console.error(`Invalid PID "${pidRaw}".`);
+      process.exit(1);
+    }
+    const ctrl = new AgyHubController();
+    const res = await ctrl.recycleMcpChild(Number(pidRaw.trim()));
+    console.log(res.message);
+    if (!res.ok) process.exit(1);
+  });
+
+const muxCmd = program
+  .command('mux')
+  .description('Manage the built-in Streamable HTTP shared MCP gateway');
+
+muxCmd
+  .command('status')
+  .description('Show configured and active shared MCP gateway endpoints')
+  .option('--json', 'Output raw JSON status')
+  .action(async (opts: { json?: boolean }) => {
+    const ctrl = new AgyHubController();
+    const s = await ctrl.getStatus();
+    const payload = {
+      port: s.config.port,
+      baseUrl: `http://127.0.0.1:${s.config.port}/__agy_hub__/mcp/`,
+      configured: s.config.sharedMcpServers.map((c) => ({
+        id: c.id,
+        enabled: c.enabled,
+        command: c.command,
+        args: c.args,
+        envKeys: c.env ? Object.keys(c.env) : [],
+        idleTimeoutMin: c.idleTimeoutMin ?? 30,
+        sourceConfigPath: c.sourceConfigPath ?? null,
+      })),
+      runtime: s.runtime?.sharedMcp ?? [],
+    };
+    if (opts.json) {
+      console.log(JSON.stringify(payload, null, 2));
+      return;
+    }
+    console.log(`Mux Base URL: ${payload.baseUrl}`);
+    console.log(`Configured:   ${payload.configured.length} external server(s) + built-in "hub"`);
+    for (const c of payload.configured) {
+      console.log(`  - ${c.id} (${c.enabled ? 'enabled' : 'disabled'}): ${c.command} ${c.args.join(' ')}`);
+    }
+    if (payload.runtime.length > 0) {
+      console.log('Runtime:');
+      for (const r of payload.runtime) {
+        console.log(
+          `  - ${r.id}: running=${r.running} pid=${r.pid ?? '-'} reqs=${r.requestCount}${r.lastError ? ` err=${r.lastError}` : ''}`
+        );
+      }
+    }
+  });
+
+muxCmd
+  .command('sync')
+  .description('Convert eligible local stdio MCP configs to shared Streamable HTTP endpoints')
+  .option('--dry-run', 'Preview changes without modifying any files')
+  .option('--all', 'Include all stdio MCP servers (including data-agent-kit-plugin)')
+  .option('--config-dir <dir>', 'Override ~/.gemini/config directory')
+  .option('--json', 'Output raw JSON result')
+  .action(
+    async (opts: { dryRun?: boolean; all?: boolean; configDir?: string; json?: boolean }) => {
+      const ctrl = new AgyHubController();
+      const res = await ctrl.syncMcpMux({
+        dryRun: Boolean(opts.dryRun),
+        includeAll: Boolean(opts.all),
+        geminiConfigDir: opts.configDir,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(res.message);
+      for (const ch of res.changes) {
+        console.log(`  [${ch.serverId}] ${ch.configPath}`);
+        console.log(`    -> ${ch.serverUrl}`);
+        console.log(`    cmd: ${ch.commandPreview}`);
+      }
+      if (res.skipped.length > 0) {
+        console.log(`Skipped ${res.skipped.length} entr(y/ies).`);
+      }
+    }
+  );
+
+muxCmd
+  .command('restore')
+  .description('Restore original mcp_config.json files from *.agy-hub-mux.bak backups')
+  .option('--dry-run', 'Preview backups without modifying any files')
+  .option('--config-dir <dir>', 'Override ~/.gemini/config directory')
+  .option('--json', 'Output raw JSON result')
+  .action(async (opts: { dryRun?: boolean; configDir?: string; json?: boolean }) => {
+    const ctrl = new AgyHubController();
+    const res = await ctrl.restoreMcpMux({
+      dryRun: Boolean(opts.dryRun),
+      geminiConfigDir: opts.configDir,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(res.message);
+    for (const r of res.restored) {
+      console.log(`  - ${r.configPath}`);
+    }
   });
 
 program.parseAsync(process.argv).catch((err: unknown) => {

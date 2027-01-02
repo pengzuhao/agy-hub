@@ -207,18 +207,21 @@ function syncControlDisabledStates(s: HubStatusSnapshot | null) {
   const rollbackBtn = el<HTMLButtonElement>('btn-rollback');
   const savePortBtn = el<HTMLButtonElement>('btn-save-port');
   const savePollBtn = el<HTMLButtonElement>('btn-save-poll');
+  const saveMemBtn = el<HTMLButtonElement>('btn-save-memlimits');
   const adoptAllBtn = el<HTMLButtonElement>('btn-adopt-all');
   const cleanupAllBtn = el<HTMLButtonElement>('btn-cleanup-all');
   const clearLogsBtn = el<HTMLButtonElement>('btn-clear-logs');
   const portInput = el<HTMLInputElement>('input-port');
   const pollInput = el<HTMLInputElement>('input-poll-interval');
+  const maxHubInput = el<HTMLInputElement>('input-max-hub-mb');
+  const maxMcpInput = el<HTMLInputElement>('input-max-mcp-mb');
   const retryBtn = el<HTMLButtonElement>('btn-retry-init');
   const refreshBtn = el<HTMLButtonElement>('btn-refresh');
   const addDirControls = document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(
     '#form-add-dir button, #form-add-dir input'
   );
   const toggles = document.querySelectorAll<HTMLInputElement>(
-    '#toggle-takeover, #toggle-isolation, #toggle-autoadopt'
+    '#toggle-takeover, #toggle-isolation, #toggle-autoadopt, #toggle-memguard'
   );
 
   if (!s) {
@@ -232,11 +235,14 @@ function syncControlDisabledStates(s: HubStatusSnapshot | null) {
     rollbackBtn.title = '等待连接状态';
     savePortBtn.disabled = true;
     savePollBtn.disabled = true;
+    saveMemBtn.disabled = true;
     adoptAllBtn.disabled = true;
     cleanupAllBtn.disabled = true;
     clearLogsBtn.disabled = true;
     portInput.disabled = true;
     pollInput.disabled = true;
+    maxHubInput.disabled = true;
+    maxMcpInput.disabled = true;
     addDirControls.forEach((ctrl) => {
       ctrl.disabled = true;
     });
@@ -252,11 +258,14 @@ function syncControlDisabledStates(s: HubStatusSnapshot | null) {
   primaryBtn.title = isHubRestartable(s) ? '重启共享 Hub 守护进程' : '启动共享 Hub 守护进程';
   savePortBtn.disabled = busy;
   savePollBtn.disabled = busy;
+  saveMemBtn.disabled = busy;
   adoptAllBtn.disabled = busy;
   cleanupAllBtn.disabled = busy;
   clearLogsBtn.disabled = busy;
   portInput.disabled = busy;
   pollInput.disabled = busy;
+  maxHubInput.disabled = busy;
+  maxMcpInput.disabled = busy;
   addDirControls.forEach((ctrl) => {
     ctrl.disabled = busy;
   });
@@ -290,14 +299,14 @@ function setBusy(nextBusy: boolean) {
   busy = nextBusy;
   document
     .querySelectorAll<HTMLButtonElement>(
-      'button[data-lockable], button[data-action], #form-add-dir button, #btn-primary-daemon, #btn-reload-ide, #btn-stop, #btn-rollback, #btn-refresh, #btn-save-port, #btn-save-poll, #btn-cleanup-all, #btn-adopt-all, #btn-clear-logs, #btn-retry-init'
+      'button[data-lockable], button[data-action], #form-add-dir button, #btn-primary-daemon, #btn-reload-ide, #btn-stop, #btn-rollback, #btn-refresh, #btn-save-port, #btn-save-poll, #btn-save-memlimits, #btn-cleanup-all, #btn-adopt-all, #btn-clear-logs, #btn-retry-init'
     )
     .forEach((b) => {
       b.disabled = nextBusy;
     });
   document
     .querySelectorAll<HTMLInputElement>(
-      '#form-add-dir input, #input-port, #input-poll-interval, #toggle-takeover, #toggle-isolation, #toggle-autoadopt'
+      '#form-add-dir input, #input-port, #input-poll-interval, #input-max-hub-mb, #input-max-mcp-mb, #toggle-takeover, #toggle-isolation, #toggle-autoadopt, #toggle-memguard'
     )
     .forEach((inp) => {
       inp.disabled = nextBusy;
@@ -373,6 +382,22 @@ function collectAlerts(s: HubStatusSnapshot): AlertItem[] {
       command: portInUse ? `lsof -nP -iTCP:${s.config.port} -sTCP:LISTEN` : undefined,
       action: { label: '查看日志', dataAction: 'view-logs' },
     });
+  }
+
+  if (s.runtime?.memory) {
+    const heavy = s.runtime.memory.heavyMcpChildren.find(
+      (c) => c.footprintMb >= s.config.maxMcpChildMemoryMb
+    );
+    if (heavy) {
+      alerts.push({
+        id: `heavy-mcp-${heavy.pid}`,
+        severity: 'warn',
+        scope: 'overview',
+        title: `MCP 子进程 ${heavy.name} 内存偏高（${heavy.footprintMb} MB）`,
+        detail: `PID ${heavy.pid} 已超过阈值 ${s.config.maxMcpChildMemoryMb} MB${s.runtime.memory.pendingRecycleReason ? `；${s.runtime.memory.pendingRecycleReason}` : ''}。`,
+        action: { label: '回收 MCP', dataAction: `recycle-mcp:${heavy.pid}`, primary: true },
+      });
+    }
   }
 
   if (s.notificationGuardPatched === false) {
@@ -868,6 +893,13 @@ function renderStatus(s: HubStatusSnapshot) {
   ) {
     metaItems.push({ text: `对话 ${s.runtime.activeRunningConversations}` });
   }
+  if (s.runtime?.memory) {
+    const gb = (s.runtime.memory.treeTotalFootprintMb / 1024).toFixed(1);
+    metaItems.push({
+      text: `内存 ${gb}G`,
+      warn: s.runtime.memory.treeTotalFootprintMb >= s.config.maxHubMemoryMb,
+    });
+  }
   metaItems.push(
     s.ideBridge.installed
       ? { text: `Bridge ${s.ideBridge.connectedWindows.length} 窗` }
@@ -902,6 +934,9 @@ function renderStatus(s: HubStatusSnapshot) {
   el<HTMLInputElement>('toggle-takeover').checked = s.config.takeoverIde;
   el<HTMLInputElement>('toggle-isolation').checked = s.config.isolateByWorkspace;
   el<HTMLInputElement>('toggle-autoadopt').checked = s.config.autoAdoptOnIdle;
+  el<HTMLInputElement>('toggle-memguard').checked = s.config.memoryGuardEnabled;
+  el<HTMLInputElement>('input-max-hub-mb').value = String(s.config.maxHubMemoryMb);
+  el<HTMLInputElement>('input-max-mcp-mb').value = String(s.config.maxMcpChildMemoryMb);
 
   const takeoverDrifted =
     (s.config.takeoverIde && !(s.ide.takeoverActive && s.ide.pointsToManagedPort)) ||
@@ -1100,6 +1135,30 @@ function bindEvents() {
     void runAction(() => callTool('app_update_settings', { autoAdoptOnIdle: checked }));
   });
 
+  el<HTMLInputElement>('toggle-memguard').addEventListener('change', (ev) => {
+    const checked = (ev.target as HTMLInputElement).checked;
+    void runAction(() => callTool('app_update_settings', { memoryGuardEnabled: checked }));
+  });
+
+  el('btn-save-memlimits').addEventListener('click', () => {
+    const maxHub = Number(el<HTMLInputElement>('input-max-hub-mb').value);
+    const maxMcp = Number(el<HTMLInputElement>('input-max-mcp-mb').value);
+    if (!Number.isFinite(maxHub) || maxHub < 512 || maxHub > 32768) {
+      showToast('Hub 内存阈值须为 512–32768 MB', 'err');
+      return;
+    }
+    if (!Number.isFinite(maxMcp) || maxMcp < 128 || maxMcp > 16384) {
+      showToast('单 MCP 内存阈值须为 128–16384 MB', 'err');
+      return;
+    }
+    void runAction(() =>
+      callTool('app_update_settings', {
+        maxHubMemoryMb: Math.round(maxHub),
+        maxMcpChildMemoryMb: Math.round(maxMcp),
+      })
+    );
+  });
+
   el('btn-cleanup-all').addEventListener('click', () => {
     void runAction(() => callTool('app_cleanup_stray', {}));
   });
@@ -1235,6 +1294,11 @@ function bindEvents() {
         .filter((d) => d.source === 'ide-storage' || d.source === 'running-process')
         .map((d) => d.path);
       void runAction(() => callTool('app_manage_dirs', { action: 'adopt', paths, restartNow: true }));
+    } else if (action?.startsWith('recycle-mcp:')) {
+      const pid = Number(action.slice('recycle-mcp:'.length));
+      if (Number.isInteger(pid) && pid > 0) {
+        void runAction(() => callTool('app_control_daemon', { action: 'recycle_mcp', pid }));
+      }
     } else if (action === 'kill-pid') {
       const pid = Number(btn.dataset.pid);
       if (Number.isInteger(pid) && pid > 0) {

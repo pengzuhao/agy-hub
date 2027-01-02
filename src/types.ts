@@ -1,3 +1,53 @@
+export interface SharedMcpServerConfig {
+  /** Unique server identifier exposed at /__agy_hub__/mcp/<id> (cannot be "hub"). */
+  id: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  enabled: boolean;
+  /** Idle timeout in minutes before stopping the upstream stdio process (0 disables idle stop). */
+  idleTimeoutMin?: number;
+  /** Original mcp_config.json path when registered via `agy-hub mux sync`. */
+  sourceConfigPath?: string;
+  /** Original key under mcpServers when registered via `agy-hub mux sync`. */
+  sourceServerKey?: string;
+}
+
+export interface SharedMcpRuntimeStatus {
+  id: string;
+  running: boolean;
+  pid: number | null;
+  footprintMb: number | null;
+  requestCount: number;
+  lastUsedAt: string | null;
+  startedAt: string | null;
+  lastError: string | null;
+  idleTimeoutMin: number;
+}
+
+export interface ChildMemoryInfo {
+  pid: number;
+  ppid: number;
+  name: string;
+  footprintMb: number;
+  rssMb: number;
+  isMcpChild: boolean;
+  isNonMcpWorkload: boolean;
+  command: string;
+}
+
+export interface HubMemorySnapshot {
+  sampledAt: string;
+  method: 'footprint' | 'rss';
+  hubFootprintMb: number;
+  treeTotalFootprintMb: number;
+  mcpTotalFootprintMb: number;
+  heavyMcpChildren: ChildMemoryInfo[];
+  activeNonMcpWorkloads: ChildMemoryInfo[];
+  pendingRecycleReason: string | null;
+}
+
 export interface AgyHubConfig {
   /** Local loopback port for the single shared agy --hub process (default 4400). */
   port: number;
@@ -19,6 +69,16 @@ export interface AgyHubConfig {
   ideSettingsPath: string;
   /** Polling interval (seconds) for health check and workspace discovery inside supervisor. */
   pollIntervalSec: number;
+  /** Enable automatic memory tree sampling and idle-only recycling. */
+  memoryGuardEnabled: boolean;
+  /** Tree total footprint threshold (MB) to trigger an idle hub restart. */
+  maxHubMemoryMb: number;
+  /** Single MCP child footprint threshold (MB) to trigger targeted child recycling. */
+  maxMcpChildMemoryMb: number;
+  /** Minimum cooldown (minutes) between automatic memory recycles. */
+  memoryRecycleCooldownMin: number;
+  /** External stdio MCP servers hosted behind /__agy_hub__/mcp/<id>. */
+  sharedMcpServers: SharedMcpServerConfig[];
 }
 
 export type DaemonRunState = 'running' | 'starting' | 'stopped' | 'degraded';
@@ -42,6 +102,10 @@ export interface DaemonRuntimeState {
   pendingAutoAdoptDirs: string[];
   /** Whether the loopback proxy matched and patched main.js for notification isolation (null until first /main.js fetch). */
   notificationGuardPatched?: boolean | null;
+  memory?: HubMemorySnapshot | null;
+  lastMemoryRecycleAt?: string | null;
+  lastMemoryRecycleReason?: string | null;
+  sharedMcp?: SharedMcpRuntimeStatus[];
   updatedAt: string;
 }
 
@@ -103,6 +167,10 @@ export interface IdeBridgeWindow {
   serverPort: number | null;
   /** Whether the loopback proxy matched and patched main.js for notification isolation (null until first /main.js fetch). */
   notificationGuardPatched?: boolean | null;
+  memory?: HubMemorySnapshot | null;
+  lastMemoryRecycleAt?: string | null;
+  lastMemoryRecycleReason?: string | null;
+  sharedMcp?: SharedMcpRuntimeStatus[];
   updatedAt: string;
 }
 

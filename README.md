@@ -28,6 +28,8 @@ AGY Hub solves this cleanly without altering the official `agy` binary:
 4. **Automatic Workspace Discovery & Idle Auto-Adopt**: Scans running `agy --hub` flags, `globalStorage/storage.json`, and recent `workspaceStorage` (including `.code-workspace` files). Adopt new directories with one click in the Sidebar UI, or turn on **Auto-Adopt on Idle** (waits until `ListConversations` reports zero active turns before restarting).
 5. **Stray Process & Stale Binary Detection**: Audits all running `agy --hub` processes (`ps` + `lsof` executable inode comparison) to flag stray hubs and outdated binaries after `agy` upgrades, and cleans them safely without ever touching the managed hub PID.
 6. **Loopback-Only & Instant Rollback**: Strictly refuses non-loopback URLs, redacts `#t=`, CSRF, and Bearer tokens from logs/state/UI, backs up IDE config once (`*.agy-hub.bak`), and restores IDE default mode in one click (`agy-hub rollback`).
+7. **Idle Memory Guard & Heavy MCP Leak Recycling**: Samples real macOS `footprint` memory across the `agy --hub` process tree (including compressed/swapped pages; falls back to RSS on non-macOS) with 4 safety guards (0 running conversations, 2 consecutive breaches, cooldown window, and protection for active non-MCP background workloads). Recycles leaking MCP children individually first, or gracefully restarts the hub when fully idle.
+8. **Built-in Single-Instance Streamable HTTP MCP Mux Gateway**: Serves shared MCP endpoints at `/__agy_hub__/mcp/<id>` behind the loopback proxy (zero-subprocess built-in `hub`; lazy single-process stdio upstreams with JSON-RPC ID remapping, full `_meta` passthrough, crash auto-recovery, and idle timeout stop). Switch and roll back anytime via `agy-hub mux sync` and `agy-hub mux restore`.
 
 ---
 
@@ -75,38 +77,46 @@ AGY Hub solves this cleanly without altering the official `agy` binary:
 - **Antigravity CLI (`~/.gemini/bin/agy`)** and **Antigravity IDE**
 - System `sqlite3`, `python3`, and `zip` (pre-installed on macOS; used for `state.vscdb` isolation updates and `.vsix` packaging)
 
-### Build & Install Antigravity Plugin
+### One-Command Setup & Verification
+
+Run the bundled setup script to install dependencies (if missing), build, link `agy-hub` globally (`npm link`, avoiding `command not found: agy-hub`), and install the native Antigravity plugin without restarting any currently running hub:
 
 ```bash
 git clone https://github.com/pengzuhao/agy-hub.git
 cd agy-hub
-npm install
-npm run build
-npm test
-npm run install:agy-plugin
+./scripts/setup.sh            # or npm run setup
+./scripts/setup.sh --verify   # runs typecheck + build + tests (or npm run verify)
 ```
+
+> Useful flags: `--dry-run` previews setup steps and runs `mux sync --dry-run`; `--enable-mux` checks for active non-MCP background workloads before restarting the hub and running `agy-hub mux sync` (pass `--force-restart` to skip the workload check).
 
 Reload Antigravity MCP servers (or reopen Antigravity) to see **AGY Hub** in the left sidebar (`global`) and side pane `+` menu (`aux_pane`).
 
-### Start the Shared Hub & IDE Bridge
+### Start the Shared Hub, Memory Guard & MCP Mux
 
 ```bash
-# Optional: link the `agy-hub` binary globally
-npm link
-
 # Install the lightweight IDE Bridge VSIX for zero-quit window reloads
 agy-hub install-bridge
 
 # Start the launchd-managed shared hub on 127.0.0.1:4400
 agy-hub start
 
-# Inspect daemon health, stray processes, and discovered workspaces
+# Inspect daemon health, stray processes, memory footprint, and discovered workspaces
 agy-hub status
+agy-hub memory
+
+# Recycle a single leaking MCP child without touching the hub or background jobs
+agy-hub recycle-mcp <pid>
+
+# Preview and enable the built-in Streamable HTTP MCP mux (backs up to *.agy-hub-mux.bak)
+agy-hub mux sync --dry-run
+agy-hub mux sync
 
 # Clean up any leftover per-window agy --hub processes
 agy-hub cleanup-stray
 
-# Anytime: restore Antigravity IDE default per-window mode
+# Anytime: restore MCP configs or Antigravity IDE default per-window mode
+agy-hub mux restore
 agy-hub rollback --stop
 ```
 
@@ -125,6 +135,11 @@ agy-hub rollback --stop
 | `agy-hub install-bridge` | Install the bundled `dist/ide-bridge/agy-hub-bridge.vsix` companion extension into Antigravity IDE |
 | `agy-hub reload-windows` | Write a fresh nonce to `~/.agy-hub/reload-trigger.json` to reload all active IDE Bridge windows in place |
 | `agy-hub isolate <on\|off>` | Toggle per-window sidebar conversation isolation (`Projects` grouping + `Current workspace` filter) and reload windows |
+| `agy-hub memory [--json]` | Inspect real `footprint` memory usage for the managed `agy --hub` process tree, MCP children, and protected background workloads |
+| `agy-hub recycle-mcp <pid>` | Re-verify that `<pid>` is an MCP child under the managed hub and send `SIGTERM` to reclaim its memory |
+| `agy-hub mux status [--json]` | Show configured and active endpoints on the built-in Streamable HTTP MCP mux gateway |
+| `agy-hub mux sync [--dry-run] [--all]` | Convert eligible local stdio MCP configs to `http://127.0.0.1:<port>/__agy_hub__/mcp/<id>` (creates `*.agy-hub-mux.bak` backups) |
+| `agy-hub mux restore [--dry-run]` | Losslessly restore original `mcp_config.json` files from `*.agy-hub-mux.bak` backups |
 | `agy-hub logs [-n, --lines <n>]` | Print the latest `n` redacted daemon log lines (default `120`, clamped `10..1000`) |
 | `agy-hub mcp` | Start the MCP stdio server for the Antigravity plugin |
 | `agy-hub daemon` | Run the foreground supervisor loop (invoked by `launchd`) |
@@ -153,8 +168,8 @@ To prevent accidental autonomous restarts by LLMs, **model-visible tools are str
 | `hub_status` | Model (read-only) | Returns daemon health, IDE takeover state, sidebar isolation, stray processes, and discovered workspaces |
 | `hub_logs` | Model (read-only) | Returns the latest redacted daemon log lines (`10..1000`) |
 | `app_get_status` / `app_get_logs` / `app_clear_logs` | App UI only | Live status polling and log management inside the panel |
-| `app_control_daemon` | App UI only | `start`, `restart`, `stop`, `rollback`, `reload_windows`, `install_bridge`, `apply_isolation` |
-| `app_update_settings` | App UI only | Update `port`, `takeoverIde`, `autoAdoptOnIdle`, `isolateByWorkspace`, `pollIntervalSec` |
+| `app_control_daemon` | App UI only | `start`, `restart`, `stop`, `rollback`, `reload_windows`, `install_bridge`, `apply_isolation`, `recycle_mcp` |
+| `app_update_settings` | App UI only | Update `port`, `takeoverIde`, `autoAdoptOnIdle`, `isolateByWorkspace`, `pollIntervalSec`, `memoryGuardEnabled`, `maxHubMemoryMb`, `maxMcpChildMemoryMb`, `memoryRecycleCooldownMin` |
 | `app_manage_dirs` | App UI only | `add`, `remove`, `adopt`, `ignore` workspace directories |
 | `app_cleanup_stray` | App UI only | Safely terminate stray non-managed `agy --hub` processes |
 
@@ -175,7 +190,12 @@ Configuration lives at `~/.agy-hub/config.json` (mode `0600`):
   "autoAdoptOnIdle": false,
   "isolateByWorkspace": true,
   "ideSettingsPath": "~/Library/Application Support/Antigravity IDE/User/settings.json",
-  "pollIntervalSec": 15
+  "pollIntervalSec": 15,
+  "memoryGuardEnabled": true,
+  "maxHubMemoryMb": 3072,
+  "maxMcpChildMemoryMb": 1024,
+  "memoryRecycleCooldownMin": 30,
+  "sharedMcpServers": []
 }
 ```
 

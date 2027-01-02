@@ -2,7 +2,65 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgyHubConfig, DaemonRuntimeState } from '../types.js';
+import type { AgyHubConfig, DaemonRuntimeState, SharedMcpServerConfig } from '../types.js';
+
+export const SERVER_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function sanitizeSharedMcpServers(raw: unknown): SharedMcpServerConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: SharedMcpServerConfig[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const command = typeof rec.command === 'string' ? rec.command.trim() : '';
+    if (!id || id === 'hub' || !SERVER_ID_RE.test(id) || seen.has(id) || !command) continue;
+    const args = Array.isArray(rec.args)
+      ? rec.args.filter((a): a is string => typeof a === 'string')
+      : [];
+    let env: Record<string, string> | undefined;
+    if (rec.env && typeof rec.env === 'object' && !Array.isArray(rec.env)) {
+      const cleanEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rec.env as Record<string, unknown>)) {
+        if (typeof v === 'string') cleanEnv[k] = v;
+      }
+      if (Object.keys(cleanEnv).length > 0) env = cleanEnv;
+    }
+    const cwd = typeof rec.cwd === 'string' && rec.cwd.trim() ? rec.cwd.trim() : undefined;
+    const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : true;
+    const idleTimeoutMin =
+      typeof rec.idleTimeoutMin === 'number' && Number.isFinite(rec.idleTimeoutMin)
+        ? Math.max(0, Math.min(1440, Math.round(rec.idleTimeoutMin)))
+        : undefined;
+    const sourceConfigPath =
+      typeof rec.sourceConfigPath === 'string' && rec.sourceConfigPath.trim()
+        ? rec.sourceConfigPath.trim()
+        : undefined;
+    const sourceServerKey =
+      typeof rec.sourceServerKey === 'string' && rec.sourceServerKey.trim()
+        ? rec.sourceServerKey.trim()
+        : undefined;
+    seen.add(id);
+    out.push({
+      id,
+      command,
+      args,
+      ...(env ? { env } : {}),
+      ...(cwd ? { cwd } : {}),
+      enabled,
+      ...(idleTimeoutMin !== undefined ? { idleTimeoutMin } : {}),
+      ...(sourceConfigPath ? { sourceConfigPath } : {}),
+      ...(sourceServerKey ? { sourceServerKey } : {}),
+    });
+  }
+  return out;
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
 
 export const LAUNCHD_LABEL = 'com.local.agy-hub';
 
@@ -80,6 +138,11 @@ export function getDefaultConfig(): AgyHubConfig {
     isolateByWorkspace: true,
     ideSettingsPath: getDefaultIdeSettingsPath(),
     pollIntervalSec: 15,
+    memoryGuardEnabled: true,
+    maxHubMemoryMb: 3072,
+    maxMcpChildMemoryMb: 1024,
+    memoryRecycleCooldownMin: 30,
+    sharedMcpServers: [],
   };
 }
 
@@ -228,6 +291,24 @@ export async function loadConfig(homeDir = getHomeDir()): Promise<AgyHubConfig> 
       parsed.pollIntervalSec <= 300
         ? Math.round(parsed.pollIntervalSec)
         : defaults.pollIntervalSec,
+    memoryGuardEnabled:
+      typeof parsed.memoryGuardEnabled === 'boolean'
+        ? parsed.memoryGuardEnabled
+        : defaults.memoryGuardEnabled,
+    maxHubMemoryMb: clampInt(parsed.maxHubMemoryMb, defaults.maxHubMemoryMb, 512, 32768),
+    maxMcpChildMemoryMb: clampInt(
+      parsed.maxMcpChildMemoryMb,
+      defaults.maxMcpChildMemoryMb,
+      128,
+      16384
+    ),
+    memoryRecycleCooldownMin: clampInt(
+      parsed.memoryRecycleCooldownMin,
+      defaults.memoryRecycleCooldownMin,
+      5,
+      1440
+    ),
+    sharedMcpServers: sanitizeSharedMcpServers(parsed.sharedMcpServers),
   };
 }
 
@@ -254,6 +335,10 @@ export async function saveConfig(
     port: validatePort(config.port),
     dirs: dedupeDirs(config.dirs),
     ignoredDirs: dedupeDirs(config.ignoredDirs),
+    maxHubMemoryMb: clampInt(config.maxHubMemoryMb, 3072, 512, 32768),
+    maxMcpChildMemoryMb: clampInt(config.maxMcpChildMemoryMb, 1024, 128, 16384),
+    memoryRecycleCooldownMin: clampInt(config.memoryRecycleCooldownMin, 30, 5, 1440),
+    sharedMcpServers: sanitizeSharedMcpServers(config.sharedMcpServers),
   };
   await atomicWriteFile(getConfigPath(homeDir), `${JSON.stringify(clean, null, 2)}\n`, 0o600);
   return clean;

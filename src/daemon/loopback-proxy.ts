@@ -18,6 +18,12 @@ export interface LoopbackProxyOptions {
   getActiveWindowDirs?: () => Promise<string[]>;
   /** Called whenever a /main.js bundle is fetched and evaluated for the notification guard patch. */
   onMainJsPatchStatus?: (info: { patched: boolean; url: string }) => void;
+  /** Handles local Streamable HTTP MCP mux endpoints (`/__agy_hub__/mcp/<serverId>`). */
+  handleMcpMuxRequest?: (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    serverId: string
+  ) => Promise<void> | void;
   onError?: (message: string) => void;
 }
 
@@ -420,6 +426,7 @@ export async function startLoopbackProxy(
     isWorkspaceIsolationEnabled = () => true,
     getActiveWindowDirs = async () => [],
     onMainJsPatchStatus,
+    handleMcpMuxRequest,
     onError,
   } = options;
   const activeSockets = new Set<net.Socket>();
@@ -900,6 +907,52 @@ export async function startLoopbackProxy(
       (reqUrl === '/__agy_hub__/should-notify' || reqUrl.startsWith('/__agy_hub__/should-notify?'))
     ) {
       void handleShouldNotify(clientReq, clientRes);
+      return;
+    }
+
+    // Internal loopback Streamable HTTP MCP multiplexer endpoints (`/__agy_hub__/mcp/<serverId>`)
+    if (reqUrl.startsWith('/__agy_hub__/mcp/')) {
+      const pathOnly = reqUrl.split(/[?#]/, 1)[0] ?? '';
+      const serverId = pathOnly.slice('/__agy_hub__/mcp/'.length).replace(/\/+$/, '');
+      if (!/^[A-Za-z0-9._-]+$/.test(serverId)) {
+        clientRes.writeHead(400, { 'Content-Type': 'application/json' });
+        clientRes.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32600, message: 'Invalid MCP server id' },
+            id: null,
+          })
+        );
+        return;
+      }
+      if (!handleMcpMuxRequest) {
+        clientRes.writeHead(404, { 'Content-Type': 'application/json' });
+        clientRes.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32001, message: 'MCP mux is not enabled on this proxy' },
+            id: null,
+          })
+        );
+        return;
+      }
+      Promise.resolve(handleMcpMuxRequest(clientReq, clientRes, serverId)).catch((err) => {
+        onError?.(
+          `[mcp-mux] unhandled error for "${serverId}": ${err instanceof Error ? err.message : String(err)}`
+        );
+        if (!clientRes.headersSent && !clientRes.destroyed) {
+          clientRes.writeHead(500, { 'Content-Type': 'application/json' });
+          clientRes.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              error: { code: -32603, message: 'Internal MCP mux error' },
+              id: null,
+            })
+          );
+        } else if (!clientRes.destroyed) {
+          clientRes.destroy();
+        }
+      });
       return;
     }
 

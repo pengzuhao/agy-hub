@@ -28,6 +28,8 @@ AGY Hub 在不修改官方 `agy` 二进制的前提下提供完整解法：
 4. **工作区自动发现与空闲自动纳管**：自动扫描在跑的 `agy --hub` 参数、`globalStorage/storage.json` 及近 14 天的 `workspaceStorage`（支持展开 `.code-workspace`）。可在侧边栏面板一键纳入新目录，或开启 **空闲自动纳入（Auto-Adopt on Idle）**——严格等待 `ListConversations` 返回 0 个运行中对话时才平滑重启，绝不打断正在执行的 Agent 任务。
 5. **游离进程与旧版本二进制巡检**：结合 `ps` 与 macOS `lsof` inode 校验，精准识别残留的游离 `agy --hub` 进程及升级后仍在运行的旧二进制版本，并支持先重载窗口再安全清理（绝不误杀主托管 Hub）。
 6. **默认安全与一键回滚**：强制仅允许 `127.0.0.1`/`localhost` 回环地址，全链路对 `#t=`、CSRF 与 Bearer Token 脱敏，首次修改 IDE 配置前自动生成 `*.agy-hub.bak` 备份，随时通过 `agy-hub rollback` 或面板按钮一键恢复 IDE 默认模式。
+7. **空闲内存自愈与重型 MCP 泄漏巡检**：基于 macOS `footprint` 真实内存采样（含压缩/Swap，非 macOS 降级 RSS）与 4 重安全守卫（0 运行中对话、连续 2 次超限、冷却期、保护活跃非 MCP 后台任务）；优先精准回收单个超标 MCP 子进程，必要时空闲平滑重启主 Hub。
+8. **内置单实例 Streamable HTTP MCP 共享网关**：在回环代理 `/__agy_hub__/mcp/<id>` 上托管共享 MCP（内置 `hub` 零子进程；外部 stdio MCP 懒启动、多客户端复用单进程、JSON-RPC ID 重映射与 `_meta` 完整透传、崩溃自动恢复与空闲超时回收），支持 `agy-hub mux sync` / `agy-hub mux restore` 一键切换与无损回滚。
 
 ---
 
@@ -75,38 +77,46 @@ AGY Hub 在不修改官方 `agy` 二进制的前提下提供完整解法：
 - **Antigravity CLI（`~/.gemini/bin/agy`）** 与 **Antigravity IDE**
 - macOS 自带 `sqlite3`、`python3` 与 `zip`（用于 `state.vscdb` 参数化写入与 `.vsix` 打包）
 
-### 构建并安装 Antigravity 原生插件
+### 一键构建、全局安装与验证
+
+推荐直接运行内置脚本，一步完成依赖检查、构建、全局 `npm link`（避免 `command not found: agy-hub`）及 Antigravity 原生插件安装（默认不重启正在运行的 Hub）：
 
 ```bash
 git clone https://github.com/pengzuhao/agy-hub.git
 cd agy-hub
-npm install
-npm run build
-npm test
-npm run install:agy-plugin
+./scripts/setup.sh            # 或 npm run setup
+./scripts/setup.sh --verify   # 运行 typecheck + build + 全部单测（或 npm run verify）
 ```
+
+> 可选参数：`--dry-run` 仅预览步骤与 MCP 迁移；`--enable-mux` 在确认无活跃非 MCP 后台任务后自动重启 Hub 并执行 `agy-hub mux sync`（可加 `--force-restart` 跳过检查）。
 
 安装完成后重载 Antigravity MCP 服务（或重启 Antigravity），即可在左侧导航栏（`global`）及右侧边栏 `+` 菜单（`aux_pane`）中打开 **AGY Hub** 控制台。
 
-### 启动共享 Hub 与 IDE Bridge
+### 启动共享 Hub、内存巡检与 MCP 共享网关
 
 ```bash
-# 可选：全局链接 `agy-hub` 命令
-npm link
-
 # 安装轻量 IDE Bridge 伴侣扩展，开启免退出一键重载窗口
 agy-hub install-bridge
 
 # 启动由 launchd 托管的共享 Hub（默认 127.0.0.1:4400）
 agy-hub start
 
-# 查看守护进程健康状态、游离进程与新发现的工作区
+# 查看守护进程健康状态、游离进程、内存占用与新发现的工作区
 agy-hub status
+agy-hub memory
+
+# 单独回收泄漏的 MCP 子进程（不影响主 Hub 或其他后台任务）
+agy-hub recycle-mcp <pid>
+
+# 预览并启用内置 Streamable HTTP MCP 共享网关（自动备份为 *.agy-hub-mux.bak）
+agy-hub mux sync --dry-run
+agy-hub mux sync
 
 # 重载窗口并清理残留的游离 agy --hub 进程
 agy-hub cleanup-stray
 
-# 随时一键回滚至 IDE 默认模式并停止后台守护
+# 随时一键无损回滚 MCP 配置或 IDE 默认模式
+agy-hub mux restore
 agy-hub rollback --stop
 ```
 
@@ -125,6 +135,11 @@ agy-hub rollback --stop
 | `agy-hub install-bridge` | 向 Antigravity IDE 安装构建好的 `dist/ide-bridge/agy-hub-bridge.vsix` 伴侣扩展 |
 | `agy-hub reload-windows` | 向 `~/.agy-hub/reload-trigger.json` 写入新 Nonce，触发所有活跃 IDE 窗口原地重载 |
 | `agy-hub isolate <on\|off>` | 开启或关闭窗口侧边栏会话隔离（`Projects` 分组 + `Current workspace` 筛选）并原地重载窗口 |
+| `agy-hub memory [--json]` | 查看托管 `agy --hub` 整棵进程树的真实 `footprint` 内存、MCP 子进程与受保护后台任务 |
+| `agy-hub recycle-mcp <pid>` | 二次核实确为托管 Hub 下的 MCP 子进程后发送 `SIGTERM` 单独回收内存 |
+| `agy-hub mux status [--json]` | 查看已配置和运行中的共享 Streamable HTTP MCP 网关端点 |
+| `agy-hub mux sync [--dry-run] [--all]` | 将本机适用的 stdio MCP 配置切换为 `http://127.0.0.1:<port>/__agy_hub__/mcp/<id>`（自动备份 `*.agy-hub-mux.bak`） |
+| `agy-hub mux restore [--dry-run]` | 从 `*.agy-hub-mux.bak` 备份无损还原原始 `mcp_config.json` |
 | `agy-hub logs [-n, --lines <n>]` | 输出最近 `n` 行已脱敏守护日志（默认 `120`，范围 `10..1000`） |
 | `agy-hub mcp` | 启动供 Antigravity 插件使用的 MCP Stdio 服务 |
 | `agy-hub daemon` | 运行前台 Supervisor 守护循环（通常由 `launchd` 调用） |
@@ -153,8 +168,8 @@ agy-hub rollback --stop
 | `hub_status` | 模型（只读） | 查询守护健康状态、IDE 接管、窗口隔离、游离进程与新发现工作区 |
 | `hub_logs` | 模型（只读） | 读取最近 `10..1000` 行脱敏日志 |
 | `app_get_status` / `app_get_logs` / `app_clear_logs` | 仅 UI 面板 | 面板状态轮询与日志查看/清空 |
-| `app_control_daemon` | 仅 UI 面板 | `start`、`restart`、`stop`、`rollback`、`reload_windows`、`install_bridge`、`apply_isolation` |
-| `app_update_settings` | 仅 UI 面板 | 更新 `port`、`takeoverIde`、`autoAdoptOnIdle`、`isolateByWorkspace`、`pollIntervalSec` |
+| `app_control_daemon` | 仅 UI 面板 | `start`、`restart`、`stop`、`rollback`、`reload_windows`、`install_bridge`、`apply_isolation`、`recycle_mcp` |
+| `app_update_settings` | 仅 UI 面板 | 更新 `port`、`takeoverIde`、`autoAdoptOnIdle`、`isolateByWorkspace`、`pollIntervalSec`、`memoryGuardEnabled`、`maxHubMemoryMb`、`maxMcpChildMemoryMb`、`memoryRecycleCooldownMin` |
 | `app_manage_dirs` | 仅 UI 面板 | 对工作区目录执行 `add`、`remove`、`adopt`、`ignore` |
 | `app_cleanup_stray` | 仅 UI 面板 | 安全清理游离非托管 `agy --hub` 进程 |
 
@@ -175,7 +190,12 @@ agy-hub rollback --stop
   "autoAdoptOnIdle": false,
   "isolateByWorkspace": true,
   "ideSettingsPath": "~/Library/Application Support/Antigravity IDE/User/settings.json",
-  "pollIntervalSec": 15
+  "pollIntervalSec": 15,
+  "memoryGuardEnabled": true,
+  "maxHubMemoryMb": 3072,
+  "maxMcpChildMemoryMb": 1024,
+  "memoryRecycleCooldownMin": 30,
+  "sharedMcpServers": []
 }
 ```
 
